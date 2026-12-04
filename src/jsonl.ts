@@ -1,5 +1,15 @@
 import { redactRawText, redactValueInspect } from './redaction.ts'
-import type { ErrorType, RunActivityEntry, RunActivityKind, RunProgressStage, RunProgressUpdate, TimeoutReason, UsageSummary } from './types.ts'
+import type {
+  ErrorType,
+  RunActivityEntry,
+  RunActivityKind,
+  RunProgressStage,
+  RunProgressStep,
+  RunProgressStepStatus,
+  RunProgressUpdate,
+  TimeoutReason,
+  UsageSummary,
+} from './types.ts'
 
 const REPORT_FENCE_RE = /```([^\r\n`]*)\r?\n([\s\S]*?)```/g
 const MAX_STORED_ERRORS = 50
@@ -30,6 +40,8 @@ const INTERMEDIATE_PHASES = new Set(['commentary', 'progress', 'status', 'analys
 const COMMAND_ITEMS = new Set(['command_execution', 'local_shell_call', 'shell_command'])
 const FILE_ITEMS = new Set(['file_change', 'patch_apply', 'apply_patch'])
 const TOOL_ITEMS = new Set(['mcp_tool_call', 'web_search', 'tool_call'])
+const PLAN_ITEMS = new Set(['todo_list', 'plan', 'update_plan'])
+const MAX_PROGRESS_STEPS = 20
 const PROGRESS_USAGE_KEYS = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens'] as const
 
 export function boundedProgressUsage(usage: UsageSummary | null): UsageSummary | null {
@@ -194,6 +206,7 @@ export class JsonlStreamAggregator {
   private phaseText = '正在推理分析…'
   private activeCommand: string | null = null
   private latestMessage: string | null = null
+  private steps: readonly RunProgressStep[] | null = null
   private readonly progressSecrets: readonly string[]
 
   constructor(progressSecrets: readonly string[] = []) {
@@ -203,6 +216,46 @@ export class JsonlStreamAggregator {
   private preview(text: string, limit = 160): string {
     const safe = redactRawText(text, this.progressSecrets).replace(/\s+/g, ' ').trim()
     return redactRawText(safe, this.progressSecrets).slice(0, limit)
+  }
+
+  private parseSteps(rawList: unknown): readonly RunProgressStep[] | null {
+    if (!Array.isArray(rawList)) return null
+    const parsed: { text: string; status: RunProgressStepStatus; explicitStatus: boolean }[] = []
+    for (const entry of rawList) {
+      if (parsed.length >= MAX_PROGRESS_STEPS) break
+      if (!isPlainObject(entry)) continue
+      const rawText = joinText(entry.text) || joinText(entry.step) || joinText(entry.title)
+      const text = this.preview(rawText, 160)
+      if (!text) continue
+
+      let status: RunProgressStepStatus = 'pending'
+      let explicitStatus = false
+      if (typeof entry.status === 'string' && entry.status.trim()) {
+        const s = entry.status.trim().toLowerCase()
+        explicitStatus = true
+        if (s === 'completed' || s === 'done') status = 'completed'
+        else if (s === 'in_progress' || s === 'in-progress' || s === 'running' || s === 'active') status = 'in_progress'
+        else if (s === 'failed' || s === 'error') status = 'failed'
+        else if (s === 'cancelled' || s === 'canceled' || s === 'skipped') status = 'cancelled'
+        else status = 'pending'
+      } else if (typeof entry.completed === 'boolean') {
+        status = entry.completed ? 'completed' : 'pending'
+      }
+      parsed.push({ text, status, explicitStatus })
+    }
+    if (parsed.length === 0) return null
+
+    // Codex todo_list 仅返回 completed 布尔值，自动将首个未完成项标为 in_progress
+    const hasExplicitInProgress = parsed.some((item) => item.status === 'in_progress')
+    const usesCompletedBoolean = parsed.some((item) => !item.explicitStatus)
+    let promoted = hasExplicitInProgress
+    return parsed.map((item) => {
+      if (!promoted && usesCompletedBoolean && item.status === 'pending') {
+        promoted = true
+        return { text: item.text, status: 'in_progress' as const }
+      }
+      return { text: item.text, status: item.status }
+    })
   }
 
   ingest(event: Record<string, unknown>, decodedAgent?: DecodedAgentText): RunProgressUpdate {
@@ -250,6 +303,19 @@ export class JsonlStreamAggregator {
         this.phaseText = '本轮执行完成，正在整理结果…'
         setActivity('lifecycle', this.phaseText)
         break
+      case 'plan.updated':
+      case 'plan_update': {
+        const parsed = this.parseSteps(event.plan ?? event.items ?? event.steps)
+        if (parsed) {
+          this.steps = parsed
+          const active = parsed.find((step) => step.status === 'in_progress')
+          if (active && (this.stage === 'starting' || this.stage === 'thinking')) {
+            this.stage = 'thinking'
+            this.phaseText = active.text
+          }
+        }
+        break
+      }
     }
 
     if (evtType.includes('error') || evtType === 'turn.failed') {
@@ -333,6 +399,16 @@ export class JsonlStreamAggregator {
         } else if (itemType === 'reasoning') {
           this.stage = 'thinking'
           this.phaseText = this.preview(joinText(item.text) || joinText(item.summary)) || '正在推理分析…'
+        } else if (PLAN_ITEMS.has(itemType)) {
+          const parsed = this.parseSteps(item.items ?? item.plan ?? item.steps)
+          if (parsed) {
+            this.steps = parsed
+            const active = parsed.find((step) => step.status === 'in_progress')
+            if (active && (this.stage === 'starting' || this.stage === 'thinking')) {
+              this.stage = 'thinking'
+              this.phaseText = active.text
+            }
+          }
         } else if (TOOL_ITEMS.has(itemType)) {
           const tool = this.preview(joinText(item.tool) || joinText(item.name) || joinText(item.query) || itemType)
           this.stage = 'tool_call'
@@ -351,6 +427,7 @@ export class JsonlStreamAggregator {
       latestMessage: this.latestMessage,
       sessionId: this.sessionId === null ? null : this.preview(this.sessionId),
       usage: boundedProgressUsage(this.usage),
+      ...(this.steps ? { steps: this.steps.map((step) => ({ ...step })) } : {}),
       activity,
     }
   }

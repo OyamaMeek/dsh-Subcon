@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { resolvePluginConfig } from '../src/config.ts'
+import { JsonlStreamAggregator } from '../src/jsonl.ts'
 import type { RunProgressUpdate } from '../src/types.ts'
 import {
   checkCodexHealth,
@@ -707,5 +708,42 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
     assert.equal(authRes.ok, false)
     assert.equal(authRes.errorType, 'auth_error')
     assert.equal(authRes.fallbackRecommended, true)
+  })
+
+  it('parses Codex todo_list and plan updates into bounded, redacted progress steps', () => {
+    const agg = new JsonlStreamAggregator(['super-secret-token'])
+    const todoUpdate = agg.ingest({
+      type: 'item.updated',
+      item: {
+        type: 'todo_list',
+        items: [
+          { text: '查看现有代码与 super-secret-token 配置', completed: true },
+          { text: '编写核心实现', completed: true },
+          { text: '编译运行示例代码并核对', completed: false },
+          { text: '整理最终报告', completed: false },
+        ],
+      },
+    })
+    assert.deepEqual(todoUpdate.steps, [
+      { text: '查看现有代码与 [REDACTED] 配置', status: 'completed' },
+      { text: '编写核心实现', status: 'completed' },
+      { text: '编译运行示例代码并核对', status: 'in_progress' },
+      { text: '整理最终报告', status: 'pending' },
+    ])
+    assert.equal(todoUpdate.phaseText, '编译运行示例代码并核对')
+
+    const boundedPlan = agg.ingest({
+      type: 'plan.updated',
+      plan: Array.from({ length: 25 }, (_, i) => ({
+        step: `步骤 ${i + 1}`,
+        status: i === 0 ? 'done' : i === 1 ? 'in_progress' : 'pending',
+      })),
+    })
+    assert.equal(boundedPlan.steps?.length, 20)
+    assert.deepEqual(boundedPlan.steps?.slice(0, 3), [
+      { text: '步骤 1', status: 'completed' },
+      { text: '步骤 2', status: 'in_progress' },
+      { text: '步骤 3', status: 'pending' },
+    ])
   })
 })

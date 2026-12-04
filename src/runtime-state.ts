@@ -14,6 +14,8 @@ import type {
   ResolvedPluginConfig,
   RunActivityEntry,
   RunProgressStage,
+  RunProgressStep,
+  RunProgressStepStatus,
   RunProgressUpdate,
   SandboxMode,
   UsageSummary,
@@ -23,8 +25,10 @@ import type {
 
 const MAX_TRACKED_RUNS = 30
 const MAX_RECENT_ACTIVITIES = 12
+const MAX_TRACKED_STEPS = 20
 const PROGRESS_NOTIFY_INTERVAL_MS = 200
 const PREVIEW_LIMIT = 400
+const VALID_STEP_STATUSES = new Set<RunProgressStepStatus>(['pending', 'in_progress', 'completed', 'failed', 'cancelled'])
 
 /**
  * 允许通过插件 UI 热修改的安全配置字段白名单（不包含任何环境变量或敏感凭据）。
@@ -72,6 +76,7 @@ export interface TrackedRunRecord {
   readonly commandsTotal?: number
   readonly activeCommand?: string | null
   readonly latestMessage?: string | null
+  readonly steps?: readonly RunProgressStep[]
   readonly recentActivities?: readonly RunActivityEntry[]
   readonly canCancel?: boolean
   readonly usage?: UsageSummary | null
@@ -146,6 +151,35 @@ function elapsedSince(startedAt: string, now: number): number {
 
 function appendActivity(run: TrackedRunRecord, activity: RunActivityEntry): readonly RunActivityEntry[] {
   return [...(run.recentActivities ?? []), activity].slice(-MAX_RECENT_ACTIVITIES)
+}
+
+function sanitizeSteps(
+  steps: readonly RunProgressStep[] | undefined,
+  secrets: readonly string[],
+): readonly RunProgressStep[] | undefined {
+  if (!Array.isArray(steps)) return undefined
+  const out: RunProgressStep[] = []
+  for (const step of steps) {
+    if (out.length >= MAX_TRACKED_STEPS) break
+    if (!step || typeof step.text !== 'string') continue
+    const text = clipPreview(step.text, secrets, 160)
+    if (!text) continue
+    const status: RunProgressStepStatus = VALID_STEP_STATUSES.has(step.status) ? step.status : 'pending'
+    out.push({ text, status })
+  }
+  return out
+}
+
+function stepsEqual(
+  a: readonly RunProgressStep[] | undefined,
+  b: readonly RunProgressStep[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i]?.text !== b[i]?.text || a[i]?.status !== b[i]?.status) return false
+  }
+  return true
 }
 
 type RunListener = (runs: readonly TrackedRunRecord[]) => void
@@ -353,6 +387,8 @@ export class SubconRuntimeState {
     }
     const last = prev.recentActivities?.at(-1)
     const added = activity && (last?.stage !== activity.stage || last.kind !== activity.kind || last.summary !== activity.summary)
+    const nextSteps = update.steps === undefined ? prev.steps : sanitizeSteps(update.steps, secrets)
+    const stepsChanged = !stepsEqual(prev.steps, nextSteps)
     this.runs[idx] = {
       ...prev,
       stage: update.stage,
@@ -368,9 +404,10 @@ export class SubconRuntimeState {
       sessionId: typeof update.sessionId === 'string' ? clipPreview(update.sessionId, secrets, 160)
         : update.sessionId === null ? null : prev.sessionId,
       usage: update.usage === undefined ? prev.usage : boundedProgressUsage(update.usage),
+      steps: nextSteps,
       recentActivities: activity && added ? appendActivity(prev, activity) : prev.recentActivities,
     }
-    this.notifyRuns(prev.stage !== update.stage || Boolean(added))
+    this.notifyRuns(prev.stage !== update.stage || Boolean(added) || stepsChanged)
   }
 
   finishRun(runId: string, result: CodexExecutionResult): void {
@@ -415,6 +452,13 @@ export class SubconRuntimeState {
     const now = Date.now()
     const at = new Date(now).toISOString()
     const summary = status === 'completed' ? 'Codex 执行完成' : status === 'cancelled' ? 'Codex 执行已取消' : 'Codex 执行失败'
+    const finalSteps = prev.steps?.map((step) => {
+      if (step.status !== 'in_progress') return step
+      return {
+        ...step,
+        status: status === 'completed' ? 'completed' as const : status === 'cancelled' ? 'cancelled' as const : 'failed' as const,
+      }
+    })
     this.cancelHooks.delete(prev.runId)
     this.runs[idx] = {
       ...prev,
@@ -427,6 +471,7 @@ export class SubconRuntimeState {
       lastEventAt: at,
       canCancel: false,
       activeCommand: null,
+      ...(finalSteps ? { steps: finalSteps } : {}),
       recentActivities: appendActivity(prev, { at, stage: 'finishing', kind: status === 'failed' ? 'error' : 'lifecycle', summary }),
     }
     this.trimFinishedRuns()
@@ -470,6 +515,7 @@ export class SubconRuntimeState {
       elapsedSec: run.status === 'running' ? elapsedSince(run.startedAt, now) : run.elapsedSec,
       route: run.route && { ...run.route },
       usage: run.usage && { ...run.usage },
+      steps: run.steps?.map((step) => ({ ...step })),
       recentActivities: run.recentActivities?.map((activity) => ({ ...activity })),
     }))
   }

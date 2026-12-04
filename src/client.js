@@ -49,20 +49,41 @@ window.__ModuleLoader__.load({
 .dsub-notice-ok{border-color:rgba(16,185,129,.35);color:#0f766e;background:rgba(16,185,129,.1)}
 .dsub-notice-err{border-color:rgba(239,68,68,.35);color:#b91c1c;background:rgba(239,68,68,.1)}
 .dsub-pre{margin:0;padding:10px 12px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.2));background:var(--dsw-alias-surface-secondary,rgba(128,128,128,.08));font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto}
-.dsub-run-list{display:flex;flex-direction:column;gap:8px}
-.dsub-run-item{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.2));border-radius:9px;padding:10px 12px;display:flex;flex-direction:column;gap:7px}
-.dsub-run-item-active{border-color:rgba(59,130,246,.42);background:rgba(59,130,246,.04)}
+.dsub-run-list{display:flex;flex-direction:column;gap:14px}
+.dsub-run-item{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.2));border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:10px;background:var(--dsw-alias-surface-primary,rgba(128,128,128,.03))}
+.dsub-run-item-active{border-color:var(--dsw-alias-border-l2,rgba(128,128,128,.3))}
 .dsub-run-top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.dsub-run-task{font-weight:500;word-break:break-word}
+.dsub-run-task{font-weight:500;font-size:13.5px;color:var(--dsw-alias-label-primary,inherit);word-break:break-word}
 .dsub-run-meta{font-size:11.5px;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.85));display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .dsub-summary{font-size:12px;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.9))}
 .dsub-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px}
-.dsub-progress-box{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-surface-secondary,rgba(59,130,246,.06));border:1px solid rgba(59,130,246,.22)}
-.dsub-progress-bar{position:relative;height:3px;width:100%;border-radius:999px;background:rgba(59,130,246,.18);overflow:hidden}
-.dsub-progress-bar-fill{position:absolute;top:0;left:0;height:100%;width:38%;border-radius:999px;background:var(--dsw-alias-accent-primary,#3b82f6);animation:dsub-indeterminate 1.4s ease-in-out infinite}
-.dsub-phase-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px}
-.dsub-phase-text{font-weight:500;color:var(--dsw-alias-label-primary,inherit);word-break:break-word}
-.dsub-cmd-line{padding:5px 8px;border-radius:6px;background:var(--dsw-alias-surface-base,rgba(0,0,0,.06));border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.18));font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;word-break:break-all;color:var(--dsw-alias-label-primary,inherit)}
+.dsub-btn-sm{padding:4px 10px;font-size:11.5px;border-radius:7px}
+.dsub-steps-card{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.22));border-radius:14px;background:var(--dsw-alias-surface-base,rgba(0,0,0,.14));padding:15px 18px}
+.dsub-steps-list{display:flex;flex-direction:column;gap:12px;margin:0;padding:0;list-style:none}
+.dsub-step-item{display:flex;align-items:flex-start;gap:11px;font-size:13.5px;line-height:1.45;word-break:break-word}
+.dsub-step-completed{color:var(--dsw-alias-label-secondary,rgba(156,163,175,.86))}
+.dsub-step-in-progress{color:var(--dsw-alias-label-primary,inherit);font-weight:500}
+.dsub-step-pending{color:var(--dsw-alias-label-secondary,rgba(156,163,175,.65));opacity:.78}
+.dsub-step-failed{color:#e05252}
+.dsub-step-cancelled{color:var(--dsw-alias-label-secondary,rgba(156,163,175,.72))}
+.dsub-step-icon{flex:0 0 18px;width:18px;height:18px;margin-top:1px;display:inline-flex;align-items:center;justify-content:center}
+.dsub-step-icon-completed{color:var(--dsw-alias-label-secondary,rgba(148,153,164,.82));opacity:.88}
+.dsub-step-icon-in-progress{color:var(--dsw-alias-label-primary,inherit)}
+.dsub-step-icon-pending{color:var(--dsw-alias-label-secondary,rgba(148,153,164,.6))}
+.dsub-step-icon-failed{color:#e05252}
+.dsub-step-icon-cancelled{color:var(--dsw-alias-label-secondary,rgba(148,153,164,.7))}
+.dsub-step-spinner{animation:dsub-spin 1.05s linear infinite;transform-origin:center}
+.dsub-step-text{flex:1 1 auto;min-width:0}
+.dsub-live-status{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 4px 0;flex-wrap:wrap}
+.dsub-live-status-main{display:flex;align-items:center;gap:11px;min-width:0}
+.dsub-live-status-text{font-size:13.5px;line-height:1.4;color:var(--dsw-alias-label-secondary,rgba(156,163,175,.88));font-variant-numeric:tabular-nums}
+.dsub-four-dots{flex:0 0 18px;width:18px;height:18px;color:#e07855;display:inline-flex;align-items:center;justify-content:center}
+.dsub-four-dots-orbit{transform-origin:10px 10px;animation:dsub-dots-spin 2.6s linear infinite}
+.dsub-four-dots-d1{animation:dsub-dot-fade 1.3s ease-in-out infinite 0s}
+.dsub-four-dots-d2{animation:dsub-dot-fade 1.3s ease-in-out infinite .32s}
+.dsub-four-dots-d3{animation:dsub-dot-fade 1.3s ease-in-out infinite .64s}
+.dsub-four-dots-d4{animation:dsub-dot-fade 1.3s ease-in-out infinite .96s}
+.dsub-cmd-line{padding:5px 9px;border-radius:7px;background:var(--dsw-alias-surface-secondary,rgba(128,128,128,.07));border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.16));font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;word-break:break-all;color:var(--dsw-alias-label-secondary,inherit)}
 .dsub-latest-msg{font-size:12px;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.92));word-break:break-word;white-space:pre-wrap}
 .dsub-timeline{display:flex;flex-direction:column;gap:4px;margin:0;padding:6px 8px;list-style:none;border-radius:7px;background:var(--dsw-alias-surface-secondary,rgba(128,128,128,.05));border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.16))}
 .dsub-timeline-item{display:flex;align-items:baseline;gap:6px;font-size:11.5px;line-height:1.45;word-break:break-word}
@@ -71,14 +92,17 @@ window.__ModuleLoader__.load({
 .dsub-timeline-kind-error{background:rgba(239,68,68,.14);color:#b91c1c}
 .dsub-timeline-kind-command{background:rgba(59,130,246,.14);color:#1d4ed8}
 .dsub-timeline-kind-file{background:rgba(16,185,129,.14);color:#0f766e}
-.dsub-timeline-details summary{cursor:pointer;font-size:11.5px;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.9));user-select:none}
-.dsub-timeline-details[open] summary{margin-bottom:5px}
+.dsub-timeline-details summary{cursor:pointer;font-size:11.5px;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.85));user-select:none}
+.dsub-timeline-details[open] summary{margin-bottom:8px}
+.dsub-details-body{display:flex;flex-direction:column;gap:8px}
 .dsub-dot-pulse{animation:dsub-pulse 1.5s ease-in-out infinite}
 .dsub-sidebar-icon-wrap{position:relative;display:inline-flex;align-items:center;justify-content:center;line-height:0}
-.dsub-sidebar-badge{position:absolute;top:-5px;right:-6px;min-width:14px;height:14px;padding:0 3px;box-sizing:border-box;border-radius:999px;background:#2563eb;color:#fff;font-size:9.5px;font-weight:700;line-height:14px;text-align:center;box-shadow:0 0 0 1.5px var(--dsw-alias-surface-primary,#fff);animation:dsub-pulse 1.6s ease-in-out infinite}
-@keyframes dsub-indeterminate{0%{left:-38%;width:38%}50%{left:32%;width:44%}100%{left:100%;width:38%}}
+.dsub-sidebar-badge{position:absolute;top:-5px;right:-6px;min-width:14px;height:14px;padding:0 3px;box-sizing:border-box;border-radius:999px;background:#e07855;color:#fff;font-size:9.5px;font-weight:700;line-height:14px;text-align:center;box-shadow:0 0 0 1.5px var(--dsw-alias-surface-primary,#fff);animation:dsub-pulse 1.6s ease-in-out infinite}
+@keyframes dsub-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+@keyframes dsub-dots-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+@keyframes dsub-dot-fade{0%,100%{opacity:1}50%{opacity:.42}}
 @keyframes dsub-pulse{0%,100%{opacity:1}50%{opacity:.45}}
-@media (prefers-reduced-motion:reduce){.dsub-progress-bar-fill,.dsub-dot-pulse,.dsub-sidebar-badge{animation:none}}
+@media (prefers-reduced-motion:reduce){.dsub-step-spinner,.dsub-four-dots-orbit,.dsub-four-dots-d1,.dsub-four-dots-d2,.dsub-four-dots-d3,.dsub-four-dots-d4,.dsub-dot-pulse,.dsub-sidebar-badge{animation:none}}
 `
 
     function ensureStyles() {
@@ -109,14 +133,14 @@ window.__ModuleLoader__.load({
       return data
     }
 
-    const STAGE_LABELS = {
-      starting: '等待首响应',
-      thinking: '分析推理',
-      running_command: '执行命令',
-      editing: '修改文件',
-      responding: '输出回复',
-      tool_call: '工具调用',
-      finishing: '整理收尾',
+    const LIVE_STAGE_TEXT = {
+      starting: '正在启动 Codex',
+      thinking: '正在思考 分析',
+      running_command: '正在运行 命令',
+      editing: '正在编辑 文件',
+      responding: '正在生成 回复',
+      tool_call: '正在运行 工具',
+      finishing: '正在整理 结果',
     }
 
     const ACTIVITY_KIND_LABELS = {
@@ -128,6 +152,8 @@ window.__ModuleLoader__.load({
       error: '异常',
     }
 
+    const MAX_DERIVED_STEPS = 8
+
     function formatClockTime(iso) {
       if (!iso || typeof iso !== 'string') return ''
       const d = new Date(iso)
@@ -138,15 +164,120 @@ window.__ModuleLoader__.load({
       return `${hh}:${mm}:${ss}`
     }
 
-    function formatElapsed(sec, integerOnly) {
-      if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '0s'
-      if (sec < 60) {
-        if (integerOnly) return `${Math.floor(sec)}s`
-        return `${sec < 10 ? sec.toFixed(1) : Math.round(sec)}s`
+    function formatChineseDuration(sec) {
+      if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '0秒'
+      const total = Math.floor(sec)
+      if (total < 60) return `${total}秒`
+      const hours = Math.floor(total / 3600)
+      const mins = Math.floor((total % 3600) / 60)
+      const rem = total % 60
+      if (hours > 0) return `${hours}小时 ${mins}分钟 ${rem}秒`
+      return `${mins}分钟 ${rem}秒`
+    }
+
+    function formatLiveStatusText(item, elapsedSec) {
+      const duration = formatChineseDuration(elapsedSec)
+      if (!item) return `正在运行 任务 ${duration}`
+      if (item.status === 'running') {
+        const prefix = LIVE_STAGE_TEXT[item.stage] || '正在运行 任务'
+        return `${prefix} ${duration}`
       }
-      const mins = Math.floor(sec / 60)
-      const rem = Math.floor(sec % 60)
-      return `${mins}m ${rem}s`
+      if (item.status === 'completed') return `已完成 · ${duration}`
+      if (item.status === 'cancelled') return `已中止 · ${duration}`
+      return `执行失败 · ${duration}`
+    }
+
+    function formatActivityStepText(entry) {
+      if (!entry || typeof entry.summary !== 'string') return ''
+      const text = entry.summary.trim()
+      if (!text) return ''
+      if (entry.kind === 'command') {
+        return /^(执行命令|运行命令|运行)[:：]/.test(text) ? text : `运行命令：${text}`
+      }
+      if (entry.kind === 'file') {
+        return /^(修改文件|编辑文件)[:：]/.test(text) ? text : `修改文件：${text}`
+      }
+      if (entry.kind === 'tool') {
+        return /^(调用工具|运行工具)[:：]/.test(text) ? text : `调用工具：${text}`
+      }
+      return text
+    }
+
+    function normalizeStepDedupeKey(text) {
+      return String(text || '')
+        .replace(/^(执行命令|运行命令|修改文件|编辑文件|调用工具|运行工具)[:：]\s*/, '')
+        .replace(/（退出码\s*-?\d+）$/, '')
+        .trim()
+    }
+
+    function deriveRunSteps(item) {
+      if (!item) return []
+      const isRunning = item.status === 'running'
+      const terminalFallback = item.status === 'completed'
+        ? 'completed'
+        : item.status === 'cancelled'
+          ? 'cancelled'
+          : 'failed'
+
+      if (Array.isArray(item.steps) && item.steps.length > 0) {
+        return item.steps
+          .filter((step) => step && typeof step.text === 'string' && step.text.trim())
+          .map((step) => {
+            const rawStatus = step.status || 'pending'
+            const status = !isRunning && rawStatus === 'in_progress' ? terminalFallback : rawStatus
+            return { text: step.text.trim(), status }
+          })
+      }
+
+      const activities = Array.isArray(item.recentActivities) ? item.recentActivities : []
+      const entries = []
+      for (const entry of activities) {
+        const text = formatActivityStepText(entry)
+        if (!text) continue
+        const dedupeKey = normalizeStepDedupeKey(text)
+        const prev = entries[entries.length - 1]
+        if (prev && prev.dedupeKey === dedupeKey && prev.kind === entry.kind) {
+          entries[entries.length - 1] = { text, kind: entry.kind, dedupeKey }
+        } else {
+          entries.push({ text, kind: entry.kind, dedupeKey })
+        }
+      }
+
+      if (!isRunning && entries.length > 1) {
+        const tail = entries[entries.length - 1]
+        if (tail && /^(Codex 执行完成|Codex 执行已取消|Codex 执行失败)$/.test(tail.text)) {
+          entries.pop()
+        }
+      }
+
+      if (isRunning && typeof item.phaseText === 'string' && item.phaseText.trim()) {
+        const phase = item.phaseText.trim()
+        const isGenericCommandDone = /^命令完成（累计\s*\d+\s*条）$/.test(phase)
+        const phaseKey = normalizeStepDedupeKey(phase)
+        const prev = entries[entries.length - 1]
+        if (!isGenericCommandDone && (!prev || prev.dedupeKey !== phaseKey)) {
+          entries.push({ text: phase, kind: 'lifecycle', dedupeKey: phaseKey })
+        }
+      }
+
+      if (entries.length === 0) {
+        const fallbackText = (typeof item.phaseText === 'string' && item.phaseText.trim())
+          || (isRunning ? '已启动 Codex，等待首条响应…' : '任务已结束')
+        return [{ text: fallbackText, status: isRunning ? 'in_progress' : terminalFallback }]
+      }
+
+      const bounded = entries.slice(-MAX_DERIVED_STEPS)
+      return bounded.map((entry, idx) => {
+        const isLast = idx === bounded.length - 1
+        if (isRunning) {
+          if (isLast) return { text: entry.text, status: 'in_progress' }
+          return { text: entry.text, status: entry.kind === 'error' ? 'failed' : 'completed' }
+        }
+        if (isLast) {
+          return { text: entry.text, status: terminalFallback }
+        }
+        return { text: entry.text, status: entry.kind === 'error' ? 'failed' : 'completed' }
+      })
     }
 
     function computeLiveElapsedSec(item, nowMs) {
@@ -397,6 +528,127 @@ window.__ModuleLoader__.load({
         return h('span', { className: 'dsub-badge' }, '已中止')
       }
       return h('span', { className: 'dsub-badge dsub-badge-err' }, h('span', { className: 'dsub-dot' }), '失败')
+    }
+
+    function renderStepIcon(status) {
+      if (status === 'completed') {
+        return h(
+          'span',
+          { className: 'dsub-step-icon dsub-step-icon-completed', 'aria-hidden': 'true' },
+          h(
+            'svg',
+            { width: 17, height: 17, viewBox: '0 0 18 18', fill: 'currentColor' },
+            h('path', {
+              fillRule: 'evenodd',
+              clipRule: 'evenodd',
+              d: 'M9 1.75a7.25 7.25 0 1 0 0 14.5 7.25 7.25 0 0 0 0-14.5ZM12.75 6.25 8.05 11.45 5.25 8.85 6.15 7.90 7.98 9.60 11.78 5.40Z',
+            }),
+          ),
+        )
+      }
+      if (status === 'in_progress') {
+        return h(
+          'span',
+          { className: 'dsub-step-icon dsub-step-icon-in-progress', 'aria-hidden': 'true' },
+          h(
+            'svg',
+            { className: 'dsub-step-spinner', width: 17, height: 17, viewBox: '0 0 18 18', fill: 'none' },
+            h('circle', {
+              cx: 9,
+              cy: 9,
+              r: 6.75,
+              stroke: 'currentColor',
+              strokeOpacity: 0.24,
+              strokeWidth: 1.75,
+            }),
+            h('circle', {
+              cx: 9,
+              cy: 9,
+              r: 6.75,
+              stroke: 'currentColor',
+              strokeWidth: 1.75,
+              strokeLinecap: 'round',
+              strokeDasharray: '11.5 31',
+            }),
+          ),
+        )
+      }
+      if (status === 'failed') {
+        return h(
+          'span',
+          { className: 'dsub-step-icon dsub-step-icon-failed', 'aria-hidden': 'true' },
+          h(
+            'svg',
+            { width: 17, height: 17, viewBox: '0 0 18 18', fill: 'none' },
+            h('circle', { cx: 9, cy: 9, r: 6.75, fill: 'currentColor', fillOpacity: 0.16, stroke: 'currentColor', strokeWidth: 1.4 }),
+            h('path', { d: 'M6.6 6.6 11.4 11.4M11.4 6.6 6.6 11.4', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round' }),
+          ),
+        )
+      }
+      if (status === 'cancelled') {
+        return h(
+          'span',
+          { className: 'dsub-step-icon dsub-step-icon-cancelled', 'aria-hidden': 'true' },
+          h(
+            'svg',
+            { width: 17, height: 17, viewBox: '0 0 18 18', fill: 'none' },
+            h('circle', { cx: 9, cy: 9, r: 6.75, stroke: 'currentColor', strokeOpacity: 0.48, strokeWidth: 1.5 }),
+            h('path', { d: 'M6.2 9h5.6', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round' }),
+          ),
+        )
+      }
+      return h(
+        'span',
+        { className: 'dsub-step-icon dsub-step-icon-pending', 'aria-hidden': 'true' },
+        h(
+          'svg',
+          { width: 17, height: 17, viewBox: '0 0 18 18', fill: 'none' },
+          h('circle', { cx: 9, cy: 9, r: 6.75, stroke: 'currentColor', strokeOpacity: 0.36, strokeWidth: 1.5 }),
+        ),
+      )
+    }
+
+    function renderFourDotsIndicator() {
+      return h(
+        'span',
+        { className: 'dsub-four-dots', 'data-testid': 'dsh-subcon-four-dots', 'aria-hidden': 'true' },
+        h(
+          'svg',
+          { width: 18, height: 18, viewBox: '0 0 20 20', fill: 'currentColor' },
+          h(
+            'g',
+            { className: 'dsub-four-dots-orbit' },
+            h('circle', { className: 'dsub-four-dots-d1', cx: 7.3, cy: 5.4, r: 2.05 }),
+            h('circle', { className: 'dsub-four-dots-d2', cx: 14.6, cy: 7.3, r: 2.05 }),
+            h('circle', { className: 'dsub-four-dots-d3', cx: 12.7, cy: 14.6, r: 2.05 }),
+            h('circle', { className: 'dsub-four-dots-d4', cx: 5.4, cy: 12.7, r: 2.05 }),
+          ),
+        ),
+      )
+    }
+
+    function renderStepsChecklist(steps) {
+      if (!Array.isArray(steps) || steps.length === 0) return null
+      return h(
+        'div',
+        { className: 'dsub-steps-card', 'data-testid': 'dsh-subcon-steps-card' },
+        h(
+          'ul',
+          { className: 'dsub-steps-list' },
+          ...steps.map((step, idx) =>
+            h(
+              'li',
+              {
+                key: `${idx}-${step.text}`,
+                className: `dsub-step-item dsub-step-${step.status.replace('_', '-')}`,
+                'data-step-status': step.status,
+              },
+              renderStepIcon(step.status),
+              h('span', { className: 'dsub-step-text' }, step.text),
+            ),
+          ),
+        ),
+      )
     }
 
     function renderActivityTimeline(activities) {
@@ -755,7 +1007,176 @@ window.__ModuleLoader__.load({
           health && health.hint ? h('div', { className: 'dsub-notice' }, health.hint) : null,
         ),
 
-        // 2. 运行时热配置卡片
+        // 2. 近期外包任务监控卡片（置顶展示实时步骤清单与状态）
+        h(
+          'section',
+          { className: 'dsub-card', 'data-testid': 'dsh-subcon-runs-card' },
+          h(
+            'div',
+            { className: 'dsub-head' },
+            h(
+              'div',
+              null,
+              h('h3', { className: 'dsub-title' }, `近期外包任务监控（${runs.length}）`),
+              h(
+                'p',
+                { className: 'dsub-subtitle' },
+                '通过本地 SSE 实时追踪经由原生子代理或增强工具外包给 Codex 的任务步骤与执行耗时，运行中可随时中止。',
+              ),
+            ),
+            h(
+              'div',
+              { className: 'dsub-actions' },
+              hasRunningTask
+                ? h(
+                    'span',
+                    { className: 'dsub-badge dsub-badge-run' },
+                    h('span', { className: 'dsub-dot dsub-dot-pulse' }),
+                    `执行中 ${runningRuns.length}`,
+                  )
+                : null,
+              h(
+                'span',
+                {
+                  className: `dsub-badge ${runsSnapshot.connection === 'live' ? 'dsub-badge-ok' : ''}`,
+                  'data-testid': 'dsh-subcon-connection-badge',
+                },
+                h('span', { className: 'dsub-dot' }),
+                runsSnapshot.connection === 'live'
+                  ? '实时连接'
+                  : runsSnapshot.connection === 'polling'
+                    ? '自动轮询'
+                    : '连接中',
+              ),
+              h(
+                'button',
+                {
+                  className: 'dsub-btn',
+                  type: 'button',
+                  disabled: runs.every((r) => r.status === 'running'),
+                  onClick: handleClearRuns,
+                },
+                '清空已完成',
+              ),
+            ),
+          ),
+          runs.length === 0
+            ? h(
+                'div',
+                { className: 'dsub-notice' },
+                '暂无外包记录。在 DSH 对话中触发 `codex_subcontract`、`codex_subcontract_resume`、`codex_subcontract_review` 或 `subagent_codex_subcon` 后将在此自动实时显示。',
+              )
+            : h(
+                'div',
+                { className: 'dsub-run-list' },
+                ...runs.map((item) => {
+                  const isRunning = item.status === 'running'
+                  const elapsedSec = computeLiveElapsedSec(item, nowMs)
+                  const steps = deriveRunSteps(item)
+                  const liveStatusText = formatLiveStatusText(item, elapsedSec)
+                  const routeLabel = item.route
+                    ? [item.route.model || item.route.provider, item.route.tier].filter(Boolean).join(' · ')
+                    : null
+                  const usageLabel = formatUsageSummary(item.usage)
+                  const activities = Array.isArray(item.recentActivities) ? item.recentActivities : []
+                  const isCancelling = Boolean(cancellingIds[item.runId])
+                  const detailSummaryParts = [
+                    activities.length > 0 ? `活动 ${activities.length} 步` : null,
+                    item.eventCount !== undefined ? `事件 ${item.eventCount}` : null,
+                    item.commandsTotal !== undefined ? `命令 ${item.commandsTotal}` : null,
+                    usageLabel,
+                  ].filter(Boolean)
+
+                  return h(
+                    'div',
+                    {
+                      key: item.runId,
+                      className: `dsub-run-item ${isRunning ? 'dsub-run-item-active' : ''}`,
+                    },
+                    h(
+                      'div',
+                      { className: 'dsub-run-top' },
+                      h('div', { className: 'dsub-run-task' }, item.taskPreview),
+                      h(
+                        'div',
+                        { className: 'dsub-badges' },
+                        !isRunning ? statusBadge(item.status) : null,
+                        h('span', { className: 'dsub-badge' }, `${item.channel}:${item.operation}`),
+                        routeLabel ? h('span', { className: 'dsub-badge dsub-mono' }, routeLabel) : null,
+                      ),
+                    ),
+                    renderStepsChecklist(steps),
+                    h(
+                      'div',
+                      { className: 'dsub-live-status', 'data-testid': 'dsh-subcon-live-status' },
+                      h(
+                        'div',
+                        {
+                          className: 'dsub-live-status-main',
+                          title: isRunning && item.activeCommand ? `$ ${item.activeCommand}` : undefined,
+                        },
+                        isRunning
+                          ? renderFourDotsIndicator()
+                          : renderStepIcon(item.status === 'completed' ? 'completed' : item.status === 'cancelled' ? 'cancelled' : 'failed'),
+                        h('span', { className: 'dsub-live-status-text' }, liveStatusText),
+                      ),
+                      isRunning && item.canCancel !== false
+                        ? h(
+                            'button',
+                            {
+                              className: 'dsub-btn dsub-btn-danger dsub-btn-sm',
+                              type: 'button',
+                              disabled: isCancelling,
+                              onClick: () => void handleCancelRun(item.runId),
+                            },
+                            isCancelling ? '中止中…' : '中止任务',
+                          )
+                        : null,
+                    ),
+                    item.hint ? h('div', { className: 'dsub-notice dsub-notice-err' }, item.hint) : null,
+                    h(
+                      'details',
+                      { className: 'dsub-timeline-details' },
+                      h(
+                        'summary',
+                        null,
+                        detailSummaryParts.length > 0
+                          ? `查看详情（${detailSummaryParts.join(' · ')}）`
+                          : '查看执行详情',
+                      ),
+                      h(
+                        'div',
+                        { className: 'dsub-details-body' },
+                        isRunning && item.activeCommand
+                          ? h('div', { className: 'dsub-cmd-line' }, `$ ${item.activeCommand}`)
+                          : null,
+                        item.latestMessage
+                          ? h('div', { className: 'dsub-latest-msg' }, item.latestMessage)
+                          : null,
+                        h(
+                          'div',
+                          { className: 'dsub-run-meta' },
+                          h('span', { className: 'dsub-mono' }, item.runId),
+                          item.cwd ? h('span', { className: 'dsub-mono' }, item.cwd) : null,
+                          item.lastEventAt && isRunning
+                            ? h('span', null, `最近活动：${formatRelativeAgo(item.lastEventAt, nowMs)}`)
+                            : null,
+                          item.eventCount !== undefined ? h('span', null, `事件: ${item.eventCount}`) : null,
+                          item.commandsTotal !== undefined ? h('span', null, `命令: ${item.commandsTotal}`) : null,
+                          usageLabel ? h('span', null, usageLabel) : null,
+                        ),
+                        activities.length > 0 ? renderActivityTimeline(activities) : null,
+                        !item.hint && item.outputPreview
+                          ? h('pre', { className: 'dsub-pre' }, item.outputPreview)
+                          : null,
+                      ),
+                    ),
+                  )
+                }),
+              ),
+        ),
+
+        // 3. 运行时热配置卡片
         draft
           ? h(
               'section',
@@ -1094,168 +1515,6 @@ window.__ModuleLoader__.load({
               )
             : null,
         ),
-
-        // 4. 近期外包任务监控卡片
-        h(
-          'section',
-          { className: 'dsub-card', 'data-testid': 'dsh-subcon-runs-card' },
-          h(
-            'div',
-            { className: 'dsub-head' },
-            h(
-              'div',
-              null,
-              h('h3', { className: 'dsub-title' }, `近期外包任务监控（${runs.length}）`),
-              h(
-                'p',
-                { className: 'dsub-subtitle' },
-                '通过本地 SSE 实时追踪经由原生子代理或增强工具外包给 Codex 的任务进展，运行中可随时中止。',
-              ),
-            ),
-            h(
-              'div',
-              { className: 'dsub-actions' },
-              hasRunningTask
-                ? h(
-                    'span',
-                    { className: 'dsub-badge dsub-badge-run' },
-                    h('span', { className: 'dsub-dot dsub-dot-pulse' }),
-                    `执行中 ${runningRuns.length}`,
-                  )
-                : null,
-              h(
-                'span',
-                {
-                  className: `dsub-badge ${runsSnapshot.connection === 'live' ? 'dsub-badge-ok' : ''}`,
-                  'data-testid': 'dsh-subcon-connection-badge',
-                },
-                h('span', { className: 'dsub-dot' }),
-                runsSnapshot.connection === 'live'
-                  ? '实时连接'
-                  : runsSnapshot.connection === 'polling'
-                    ? '自动轮询'
-                    : '连接中',
-              ),
-              h(
-                'button',
-                {
-                  className: 'dsub-btn',
-                  type: 'button',
-                  disabled: runs.every((r) => r.status === 'running'),
-                  onClick: handleClearRuns,
-                },
-                '清空已完成',
-              ),
-            ),
-          ),
-          runs.length === 0
-            ? h(
-                'div',
-                { className: 'dsub-notice' },
-                '暂无外包记录。在 DSH 对话中触发 `codex_subcontract`、`codex_subcontract_resume`、`codex_subcontract_review` 或 `subagent_codex_subcon` 后将在此自动实时显示。',
-              )
-            : h(
-                'div',
-                { className: 'dsub-run-list' },
-                ...runs.map((item) => {
-                  const isRunning = item.status === 'running'
-                  const elapsedSec = computeLiveElapsedSec(item, nowMs)
-                  const stageLabel = item.stage ? STAGE_LABELS[item.stage] || item.stage : null
-                  const routeLabel = item.route
-                    ? [item.route.model || item.route.provider, item.route.tier].filter(Boolean).join(' · ')
-                    : null
-                  const usageLabel = formatUsageSummary(item.usage)
-                  const activities = Array.isArray(item.recentActivities) ? item.recentActivities : []
-                  const isCancelling = Boolean(cancellingIds[item.runId])
-
-                  return h(
-                    'div',
-                    {
-                      key: item.runId,
-                      className: `dsub-run-item ${isRunning ? 'dsub-run-item-active' : ''}`,
-                    },
-                    h(
-                      'div',
-                      { className: 'dsub-run-top' },
-                      h(
-                        'div',
-                        { className: 'dsub-badges' },
-                        statusBadge(item.status),
-                        isRunning && stageLabel ? h('span', { className: 'dsub-badge' }, stageLabel) : null,
-                        h('span', { className: 'dsub-badge' }, `${item.channel}:${item.operation}`),
-                        routeLabel ? h('span', { className: 'dsub-badge dsub-mono' }, routeLabel) : null,
-                        h(
-                          'span',
-                          { className: 'dsub-badge' },
-                          isRunning ? `已运行 ${formatElapsed(elapsedSec, true)}` : formatElapsed(elapsedSec, false),
-                        ),
-                      ),
-                      isRunning && item.canCancel !== false
-                        ? h(
-                            'button',
-                            {
-                              className: 'dsub-btn dsub-btn-danger',
-                              type: 'button',
-                              disabled: isCancelling,
-                              onClick: () => void handleCancelRun(item.runId),
-                            },
-                            isCancelling ? '中止中…' : '中止任务',
-                          )
-                        : null,
-                    ),
-                    h('div', { className: 'dsub-run-task' }, item.taskPreview),
-                    isRunning
-                      ? h(
-                          'div',
-                          { className: 'dsub-progress-box' },
-                          h('div', { className: 'dsub-progress-bar' }, h('div', { className: 'dsub-progress-bar-fill' })),
-                          h(
-                            'div',
-                            { className: 'dsub-phase-row' },
-                            h('span', { className: 'dsub-phase-text' }, item.phaseText || '正在执行 Codex 任务…'),
-                            item.lastEventAt
-                              ? h(
-                                  'span',
-                                  { className: 'dsub-timeline-time' },
-                                  `最近活动：${formatRelativeAgo(item.lastEventAt, nowMs)}`,
-                                )
-                              : null,
-                          ),
-                          item.activeCommand
-                            ? h('div', { className: 'dsub-cmd-line' }, `$ ${item.activeCommand}`)
-                            : null,
-                          item.latestMessage
-                            ? h('div', { className: 'dsub-latest-msg' }, item.latestMessage)
-                            : null,
-                        )
-                      : null,
-                    h(
-                      'div',
-                      { className: 'dsub-run-meta' },
-                      h('span', { className: 'dsub-mono' }, item.runId),
-                      item.cwd ? h('span', { className: 'dsub-mono' }, item.cwd) : null,
-                      item.eventCount !== undefined ? h('span', null, `事件: ${item.eventCount}`) : null,
-                      item.commandsTotal !== undefined ? h('span', null, `命令: ${item.commandsTotal}`) : null,
-                      usageLabel ? h('span', null, usageLabel) : null,
-                    ),
-                    isRunning && activities.length > 0
-                      ? renderActivityTimeline(activities)
-                      : !isRunning && activities.length > 0
-                        ? h(
-                            'details',
-                            { className: 'dsub-timeline-details' },
-                            h('summary', null, `查看执行时间线（${activities.length} 步）`),
-                            renderActivityTimeline(activities),
-                          )
-                        : null,
-                    item.hint ? h('div', { className: 'dsub-notice dsub-notice-err' }, item.hint) : null,
-                    !item.hint && item.outputPreview
-                      ? h('pre', { className: 'dsub-pre' }, item.outputPreview)
-                      : null,
-                  )
-                }),
-              ),
-        ),
       )
     }
 
@@ -1386,6 +1645,9 @@ window.__ModuleLoader__.load({
     exports.SubconMainPage = SubconMainPage
     exports.SubconSidebarIcon = SubconSidebarIcon
     exports.createRunsStore = createRunsStore
+    exports.deriveRunSteps = deriveRunSteps
+    exports.formatChineseDuration = formatChineseDuration
+    exports.formatLiveStatusText = formatLiveStatusText
     exports.__runsStore = runsStore
     return module.exports
   },

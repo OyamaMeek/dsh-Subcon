@@ -525,6 +525,73 @@ describe('runtime state persistence & web API security/lifecycle', () => {
     assert.equal(state.listRuns().length, 30)
     assert.equal(await state.cancelRun(oldest), false)
   })
+
+  it('tracks redacted structured steps, notifies immediately on step changes, and finalizes active steps on exit', () => {
+    const state = new SubconRuntimeState({
+      baseRawConfig: { isolatedEnvKeys: ['STEP_SECRET'], env: { STEP_SECRET: 'step-secret-999' } },
+      settingsFilePath: null,
+    })
+    const snapshots: (readonly TrackedRunRecord[])[] = []
+    const unsubscribe = state.subscribeRuns((runs) => snapshots.push(runs))
+    const runId = state.beginRun({ channel: 'tool', operation: 'subcontract', taskPreview: '结构化步骤测试', cwd: tmpDir })
+    const initialCount = snapshots.length
+
+    state.updateRunProgress(runId, {
+      stage: 'thinking',
+      phaseText: '编译运行示例代码并核对',
+      eventCount: 1,
+      commandsTotal: 0,
+      steps: [
+        { text: '读取 step-secret-999 配置文件', status: 'completed' },
+        { text: '编译运行示例代码并核对', status: 'in_progress' },
+      ],
+    })
+    assert.equal(snapshots.length, initialCount + 1)
+
+    // 同阶段下仅步骤推进仍立即通知前端
+    state.updateRunProgress(runId, {
+      stage: 'thinking',
+      phaseText: '整理输出',
+      eventCount: 2,
+      commandsTotal: 0,
+      steps: [
+        { text: '读取 step-secret-999 配置文件', status: 'completed' },
+        { text: '编译运行示例代码并核对', status: 'completed' },
+        { text: '整理输出', status: 'in_progress' },
+      ],
+    })
+    assert.equal(snapshots.length, initialCount + 2)
+    const liveSteps = state.listRuns()[0]?.steps
+    assert.deepEqual(liveSteps, [
+      { text: '读取 [REDACTED] 配置文件', status: 'completed' },
+      { text: '编译运行示例代码并核对', status: 'completed' },
+      { text: '整理输出', status: 'in_progress' },
+    ])
+
+    state.finishRun(runId, {
+      ok: true,
+      operation: 'subcontract',
+      cwd: tmpDir,
+      exitCode: 0,
+      elapsedSec: 209,
+      sessionId: SESSION_ID,
+      output: '完成',
+      usage: null,
+      eventCount: 3,
+      commandsTotal: 1,
+      route: ROUTE,
+      sandbox: 'workspace-write',
+      isolated: true,
+      ephemeral: true,
+    })
+    assert.deepEqual(state.listRuns()[0]?.steps, [
+      { text: '读取 [REDACTED] 配置文件', status: 'completed' },
+      { text: '编译运行示例代码并核对', status: 'completed' },
+      { text: '整理输出', status: 'completed' },
+    ])
+    unsubscribe()
+    state.dispose()
+  })
 })
 
 describe('browser client bundle (src/client.js)', () => {
@@ -719,9 +786,22 @@ describe('browser client bundle (src/client.js)', () => {
     store.reset()
   })
 
-  it('renders sidebar running badge and live progress timeline in SubconPanel', () => {
+  it('renders sidebar running badge, checklist steps card, and 4-dot live status in SubconPanel', () => {
     const exported = loadClientBundle()
     const store = exported.__runsStore
+
+    assert.equal(exported.formatChineseDuration(0), '0秒')
+    assert.equal(exported.formatChineseDuration(29), '29秒')
+    assert.equal(exported.formatChineseDuration(209), '3分钟 29秒')
+    assert.equal(exported.formatChineseDuration(3725), '1小时 2分钟 5秒')
+    assert.equal(
+      exported.formatLiveStatusText({ status: 'running', stage: 'running_command' }, 209),
+      '正在运行 命令 3分钟 29秒',
+    )
+    assert.equal(
+      exported.formatLiveStatusText({ status: 'completed', stage: 'finishing' }, 12.4),
+      '已完成 · 12秒',
+    )
 
     // 1) 无运行任务时不显示角标
     store.setRuns([])
@@ -732,17 +812,18 @@ describe('browser client bundle (src/client.js)', () => {
     )
     assert.equal(idleIcon.props.title, 'Codex 外包')
 
-    // 2) 有运行任务时左侧栏显示数量角标与当前阶段悬停摘要
+    // 2) 有运行任务时左侧栏显示数量角标，面板呈现步骤清单卡片与 4 点状态栏
     const nowIso = new Date().toISOString()
+    const started3m29sAgo = new Date(Date.now() - 209_000).toISOString()
     store.setRuns([
       {
         runId: 'run-live-1',
         channel: 'tool',
         operation: 'subcontract',
         status: 'running',
-        taskPreview: '补齐实时进度监控',
+        taskPreview: '整理 C++ 笔记并核对代码',
         cwd: '/repo',
-        startedAt: nowIso,
+        startedAt: started3m29sAgo,
         lastEventAt: nowIso,
         stage: 'running_command',
         phaseText: '执行命令：npm test',
@@ -752,6 +833,13 @@ describe('browser client bundle (src/client.js)', () => {
         commandsTotal: 2,
         canCancel: true,
         route: { slot: 'primary', provider: 'openai', tier: 'senior', model: 'gpt-6.2-sol', effort: 'high' },
+        steps: [
+          { text: '查看 C++ 照片和现有 Python 笔记格式', status: 'completed' },
+          { text: '逐张读取照片内容', status: 'completed' },
+          { text: '找出漏拍的部分', status: 'completed' },
+          { text: '编写 C++ 笔记 md', status: 'completed' },
+          { text: '编译运行示例代码并核对', status: 'in_progress' },
+        ],
         recentActivities: [
           { at: nowIso, stage: 'starting', kind: 'lifecycle', summary: '已派发给 Codex（subcontract）' },
           { at: nowIso, stage: 'running_command', kind: 'command', summary: '执行命令：npm test' },
@@ -773,6 +861,8 @@ describe('browser client bundle (src/client.js)', () => {
         usage: { input_tokens: 2400, output_tokens: 510 },
         outputPreview: '未发现阻塞问题',
         recentActivities: [
+          { at: nowIso, stage: 'running_command', kind: 'command', summary: 'git diff' },
+          { at: nowIso, stage: 'thinking', kind: 'command', summary: 'git diff' },
           { at: nowIso, stage: 'finishing', kind: 'lifecycle', summary: 'Codex 执行完成' },
         ],
       },
@@ -784,20 +874,32 @@ describe('browser client bundle (src/client.js)', () => {
     assert.equal(collectText(badges[0]), '1')
     assert.match(activeIcon.props.title, /Codex 外包执行中 \(1\)：执行命令：npm test/)
 
-    // 3) SubconPanel 渲染实时进度条、当前命令、活动时间线、中止按钮与已完成任务的折叠时间线/Token
+    // 3) Fallback 步骤派生会对相邻重复命令去重，并在完成后清理冗余终态行
+    const derivedDoneSteps = exported.deriveRunSteps(store.getSnapshot().runs[1])
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(derivedDoneSteps)),
+      [{ text: '运行命令：git diff', status: 'completed' }],
+    )
+
+    // 4) SubconPanel 渲染步骤清单卡片、已完成勾选与进行中圆环、底部 4 点运行状态栏、中止按钮与折叠详情
     const panelTree = exported.SubconPanel({ view: 'page' })
     const panelText = collectText(panelTree)
     assert.match(panelText, /执行中 1/)
-    assert.match(panelText, /执行命令：npm test/)
+    assert.match(panelText, /查看 C\+\+ 照片和现有 Python 笔记格式/)
+    assert.match(panelText, /编译运行示例代码并核对/)
+    assert.match(panelText, /正在运行 命令 3分钟 29秒/)
+    assert.match(panelText, /已完成 · 12秒/)
     assert.match(panelText, /\$ npm test/)
     assert.match(panelText, /正在验证 SSE 推送测试/)
     assert.match(panelText, /事件: 9/)
     assert.match(panelText, /命令: 2/)
     assert.match(panelText, /中止任务/)
-    assert.match(panelText, /查看执行时间线（1 步）/)
     assert.match(panelText, /Tokens: 入 2\.4k \/ 出 510/)
-    assert.ok(findNodes(panelTree, (n) => n.props && n.props.className === 'dsub-progress-bar').length >= 1)
-    assert.ok(findNodes(panelTree, (n) => n.type === 'details').length >= 1)
+    assert.equal(findNodes(panelTree, (n) => n.props && n.props['data-testid'] === 'dsh-subcon-steps-card').length, 2)
+    assert.equal(findNodes(panelTree, (n) => n.props && n.props['data-testid'] === 'dsh-subcon-four-dots').length, 1)
+    assert.equal(findNodes(panelTree, (n) => n.props && n.props['data-step-status'] === 'completed').length, 5)
+    assert.equal(findNodes(panelTree, (n) => n.props && n.props['data-step-status'] === 'in_progress').length, 1)
+    assert.ok(findNodes(panelTree, (n) => n.type === 'details').length >= 2)
 
     store.reset()
   })

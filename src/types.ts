@@ -180,6 +180,12 @@ export interface ResolvedRoute {
 
 export type RunProgressStage = 'starting' | 'thinking' | 'running_command' | 'editing' | 'responding' | 'tool_call' | 'finishing'
 export type RunActivityKind = 'lifecycle' | 'command' | 'file' | 'message' | 'tool' | 'error'
+export type RunProgressStepStatus = 'pending' | 'in_progress' | 'completed' | 'failed' | 'cancelled'
+
+export interface RunProgressStep {
+  readonly text: string
+  readonly status: RunProgressStepStatus
+}
 
 export interface RunActivityEntry {
   readonly at: string
@@ -197,6 +203,7 @@ export interface RunProgressUpdate {
   latestMessage?: string | null
   sessionId?: string | null
   usage?: UsageSummary | null
+  steps?: readonly RunProgressStep[]
   activity?: RunActivityEntry
 }
 

@@ -54,3 +54,16 @@
   - `npm test`：45/45 通过（含全部后端实时进度、全通道取消、本地 SSE 鉴权与前端组件/Store 单测）。
 - **涉及文件**：`src/client.js`、`test/web-ui.test.ts`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
 - **提交信息**：`f6012fb` feat(ui): stream live Codex progress and sidebar badge
+
+## 2026-12-04 20:12 (+08:00)
+
+- **用户需求**：将 Codex 实时进度显示升级为参考截图风格——圆角步骤清单卡片（已完成灰圆勾选 + 当前步骤旋转圆环高亮）搭配底部 4 点动效与「正在运行 命令 X分钟 Y秒」状态栏。
+- **实际改动**：
+  - 后端步骤流支持（`src/types.ts`、`src/jsonl.ts`、`src/runtime-state.ts`）：新增 `RunProgressStep` 与 `RunProgressStepStatus`；`JsonlStreamAggregator` 解析 Codex `todo_list` / `plan` / `update_plan` / `plan.updated` 事件（自动将首个未完成布尔项标为 `in_progress`，全链路脱敏并限制最多 20 步）；`SubconRuntimeState` 在步骤变化时即时推送 SSE 并在任务完成/失败/取消时收口活动步骤状态。
+  - 前端进度展示重设计（`src/client.js`）：监控卡片置顶至顶部健康卡片下方；每条运行记录展示圆角步骤清单卡片（`dsub-steps-card`，支持真实 `steps` 与无计划时的活动流去重回退派生 `deriveRunSteps`），已完成步骤以 `evenodd` 镂空勾选灰圆配次级灰字、当前步骤以旋转圆环配高亮主色；卡片下方呈现珊瑚橙 4 点动画图标（`dsub-four-dots`）+ 中文状态与耗时（`正在运行 命令 3分钟 29秒`）+ 右侧「中止任务」按钮，技术明细（`$ cmd`、最新消息、事件/命令计数、Token、原始时间线与输出预览）收纳至折叠详情区，且完整遵循 `prefers-reduced-motion`。
+  - 测试更新（`test/runner.test.ts`、`test/web-ui.test.ts`）：新增 `todo_list`/`plan.updated` 脱敏与上限测试、`SubconRuntimeState` 步骤即时通知与终态收口测试，以及前端 `formatChineseDuration`、`formatLiveStatusText`、`deriveRunSteps`、步骤清单卡片与 4 点状态栏断言。
+- **验证**：
+  - `npm test`：47/47 通过（含真实本地 HTTP SSE 测试）。
+  - `node --check src/client.js` 与 `git diff --check`：通过。
+- **涉及文件**：`src/types.ts`、`src/jsonl.ts`、`src/runtime-state.ts`、`src/client.js`、`test/runner.test.ts`、`test/web-ui.test.ts`、`memory/progress.md`、`docs/CHANGELOG.md`
+- **提交信息**：待提交
