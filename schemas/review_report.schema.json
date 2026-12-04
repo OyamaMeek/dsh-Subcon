@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SubcontractReviewReport",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "verdict",
+    "summary",
+    "findings",
+    "missing_tests",
+    "verified_good"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["approve", "request_changes", "needs_discussion"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "severity",
+          "file",
+          "line_range",
+          "issue",
+          "repro_or_impact",
+          "suggested_fix"
+        ],
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": ["critical", "high", "medium", "low"]
+          },
+          "file": { "type": "string" },
+          "line_range": { "type": "string" },
+          "issue": { "type": "string" },
+          "repro_or_impact": { "type": "string" },
+          "suggested_fix": { "type": "string" }
+        }
+      }
+    },
+    "missing_tests": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "verified_good": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

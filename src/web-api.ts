@@ -1,0 +1,309 @@
+import { checkCodexHealth, executeSubcontract } from './runner.ts'
+import type { SubconRuntimeState } from './runtime-state.ts'
+import { disposeCordisHandle } from './subagent-provider.ts'
+import type { ActiveChannelsState } from './system-prompt.ts'
+import type { CordisCleanup, DshContext } from './types.ts'
+
+export const WEB_ROUTE_PREFIX = '/dsh-subcon'
+const MAX_BODY_BYTES = 64 * 1024
+
+function sendJson(res: any, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload)
+  if (typeof res.writeHead === 'function') {
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    })
+  }
+  res.end(body)
+}
+
+function isLocalHostHeader(host: string): boolean {
+  const trimmed = host.trim().toLowerCase()
+  if (!trimmed) return false
+  // 匹配 localhost(:port)、127.0.0.1(:port)、[::1](:port)
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/.test(trimmed)
+}
+
+/**
+ * 守住本地 Web 接口鉴权边界：仅接受本地 loopback Host 且校验 Origin 同源，防止跨站 CSRF。
+ */
+export function guardLocalRequest(req: any, res: any): boolean {
+  const headers = (req?.headers ?? {}) as Record<string, string | string[] | undefined>
+  const rawHost = headers.host
+  const host = Array.isArray(rawHost) ? rawHost[0] ?? '' : rawHost ?? ''
+  if (!isLocalHostHeader(host)) {
+    sendJson(res, 403, { ok: false, code: 'forbidden', error: '仅允许本地回环地址访问 dsh-subcon 接口' })
+    return false
+  }
+  const rawOrigin = headers.origin
+  const origin = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin
+  if (typeof origin === 'string' && origin.length > 0) {
+    let originHost: string | null = null
+    try {
+      originHost = new URL(origin).host.toLowerCase()
+    } catch {
+      originHost = null
+    }
+    if (originHost !== host.toLowerCase()) {
+      sendJson(res, 403, { ok: false, code: 'forbidden', error: '拒绝跨站 Origin 请求' })
+      return false
+    }
+  }
+  return true
+}
+
+function readJsonBody(req: any): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const contentType = String(req?.headers?.['content-type'] ?? '').toLowerCase()
+    if (contentType && !contentType.includes('application/json')) {
+      reject(Object.assign(new Error('仅接受 application/json 请求体'), { status: 415 }))
+      return
+    }
+    let bytes = 0
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+      bytes += buf.length
+      if (bytes > MAX_BODY_BYTES) {
+        reject(Object.assign(new Error('请求体超过 64 KB 限制'), { status: 413 }))
+        req.destroy?.()
+        return
+      }
+      chunks.push(buf)
+    })
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8').trim()
+      if (!text) {
+        resolve({})
+        return
+      }
+      try {
+        const parsed = JSON.parse(text) as unknown
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(Object.assign(new Error('请求体必须为 JSON 对象'), { status: 400 }))
+          return
+        }
+        resolve(parsed as Record<string, unknown>)
+      } catch {
+        reject(Object.assign(new Error('JSON 请求体格式错误'), { status: 400 }))
+      }
+    })
+    req.on('error', (err: Error) => reject(err))
+  })
+}
+
+export interface RegisterWebApiOptions {
+  readonly state: SubconRuntimeState
+  readonly getActiveChannels: () => ActiveChannelsState
+}
+
+export function registerSubconWebApi(
+  ctx: DshContext,
+  options: RegisterWebApiOptions,
+): (() => Promise<void> | void) | null {
+  const webServer = ctx.get?.('webServer') ?? ctx.webServer
+  if (!webServer || typeof webServer.register !== 'function') {
+    return null
+  }
+
+  const { state, getActiveChannels } = options
+
+  const attach = (): CordisCleanup => {
+    const handles: CordisCleanup[] = []
+
+    handles.push(
+      webServer.register({
+        kind: 'exact',
+        path: `${WEB_ROUTE_PREFIX}/status`,
+        handler: async (req, res) => {
+          if (!guardLocalRequest(req, res)) return
+          if (req.method !== 'GET') {
+            sendJson(res, 405, { ok: false, error: 'GET only' })
+            return
+          }
+          const cfg = state.getConfig()
+          const health = checkCodexHealth(cfg)
+          sendJson(res, 200, {
+            ok: true,
+            health,
+            settings: state.toPublicSettingsView(),
+            overrides: state.getOverrides(),
+            activeChannels: getActiveChannels(),
+            runs: state.listRuns(),
+          })
+        },
+      }),
+    )
+
+    handles.push(
+      webServer.register({
+        kind: 'exact',
+        path: `${WEB_ROUTE_PREFIX}/health`,
+        handler: async (req, res) => {
+          if (!guardLocalRequest(req, res)) return
+          if (req.method !== 'POST' && req.method !== 'GET') {
+            sendJson(res, 405, { ok: false, error: 'GET or POST only' })
+            return
+          }
+          const health = checkCodexHealth(state.getConfig())
+          sendJson(res, 200, { ok: true, health })
+        },
+      }),
+    )
+
+    handles.push(
+      webServer.register({
+        kind: 'exact',
+        path: `${WEB_ROUTE_PREFIX}/settings`,
+        handler: async (req, res) => {
+          if (!guardLocalRequest(req, res)) return
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: 'POST only' })
+            return
+          }
+          try {
+            const body = await readJsonBody(req)
+            if (body.reset === true) {
+              state.resetOverrides()
+            } else {
+              const patch = (body.settings && typeof body.settings === 'object' && !Array.isArray(body.settings))
+                ? (body.settings as Record<string, unknown>)
+                : body
+              state.updateOverrides(patch)
+            }
+            const health = checkCodexHealth(state.getConfig())
+            sendJson(res, 200, {
+              ok: true,
+              health,
+              settings: state.toPublicSettingsView(),
+              overrides: state.getOverrides(),
+            })
+          } catch (err) {
+            const status = typeof (err as { status?: unknown })?.status === 'number'
+              ? (err as { status: number }).status
+              : 400
+            sendJson(res, status, {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            })
+          }
+        },
+      }),
+    )
+
+    handles.push(
+      webServer.register({
+        kind: 'exact',
+        path: `${WEB_ROUTE_PREFIX}/dry-run`,
+        handler: async (req, res) => {
+          if (!guardLocalRequest(req, res)) return
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: 'POST only' })
+            return
+          }
+          try {
+            const body = await readJsonBody(req)
+            const task = typeof body.task === 'string' ? body.task.trim() : ''
+            if (!task) {
+              sendJson(res, 400, { ok: false, error: '请输入要预览的任务内容' })
+              return
+            }
+            const filesHint = Array.isArray(body.filesHint)
+              ? body.filesHint.filter((x): x is string => typeof x === 'string')
+              : undefined
+            const acceptanceCriteria = Array.isArray(body.acceptanceCriteria)
+              ? body.acceptanceCriteria.filter((x): x is string => typeof x === 'string')
+              : undefined
+            const verificationCommands = Array.isArray(body.verificationCommands)
+              ? body.verificationCommands.filter((x): x is string => typeof x === 'string')
+              : undefined
+            const result = await executeSubcontract(
+              {
+                task,
+                cwd: process.cwd(),
+                taskType: body.taskType === 'general' ? 'general' : 'engineering',
+                filesHint,
+                acceptanceCriteria,
+                verificationCommands,
+                structuredOutput: typeof body.structuredOutput === 'boolean' ? body.structuredOutput : undefined,
+                dryRun: true,
+              },
+              state.getConfig(),
+            )
+            sendJson(res, 200, { ok: true, preview: result })
+          } catch (err) {
+            const status = typeof (err as { status?: unknown })?.status === 'number'
+              ? (err as { status: number }).status
+              : 400
+            sendJson(res, status, {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            })
+          }
+        },
+      }),
+    )
+
+    handles.push(
+      webServer.register({
+        kind: 'exact',
+        path: `${WEB_ROUTE_PREFIX}/cancel`,
+        handler: async (req, res) => {
+          if (!guardLocalRequest(req, res)) return
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: 'POST only' })
+            return
+          }
+          try {
+            const body = await readJsonBody(req)
+            const runId = typeof body.runId === 'string' ? body.runId.trim() : ''
+            if (!runId) {
+              sendJson(res, 400, { ok: false, error: '缺少 runId' })
+              return
+            }
+            const cancelled = await state.cancelRun(runId)
+            sendJson(res, 200, { ok: true, cancelled, runs: state.listRuns() })
+          } catch (err) {
+            const status = typeof (err as { status?: unknown })?.status === 'number'
+              ? (err as { status: number }).status
+              : 400
+            sendJson(res, status, {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            })
+          }
+        },
+      }),
+    )
+
+    handles.push(
+      webServer.register({
+        kind: 'exact',
+        path: `${WEB_ROUTE_PREFIX}/runs/clear`,
+        handler: async (req, res) => {
+          if (!guardLocalRequest(req, res)) return
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: 'POST only' })
+            return
+          }
+          const cleared = state.clearFinishedRuns()
+          sendJson(res, 200, { ok: true, cleared, runs: state.listRuns() })
+        },
+      }),
+    )
+
+    return async () => {
+      for (const h of handles.reverse()) {
+        await disposeCordisHandle(h)
+      }
+    }
+  }
+
+  if (typeof ctx.effect === 'function') {
+    const effectHandle = ctx.effect(attach)
+    return () => disposeCordisHandle(effectHandle)
+  }
+  const handle = attach()
+  return () => disposeCordisHandle(handle)
+}
