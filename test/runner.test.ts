@@ -5,12 +5,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { resolvePluginConfig } from '../src/config.ts'
+import type { RunProgressUpdate } from '../src/types.ts'
 import {
   checkCodexHealth,
   executeResume,
   executeReview,
   executeSubcontract,
   killProcessTree,
+  startResumeExecution,
+  startReviewExecution,
   startSubcontractExecution,
 } from '../src/runner.ts'
 
@@ -56,6 +59,31 @@ process.stdin.on('end', () => {
   if (mode === 'hang-after-event') {
     process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: '${VALID_UUID}' }) + '\\n');
     setTimeout(() => {}, 60000);
+    return;
+  }
+
+  if (mode === 'progress') {
+    const secret = process.env.MOCK_ECHO_SECRET;
+    const providerSecret = process.env.MOCK_PROVIDER_KEY;
+    const emit = (type, data = {}) => process.stdout.write(JSON.stringify({ type, ...data }) + '\\n');
+    const item = (event, type, data = {}) => emit('item.' + event, { item: { type, ...data } });
+    emit('thread.started', { thread_id: '${VALID_UUID}' });
+    emit('turn.started');
+    item('started', 'command_execution', { command: ['test-tool', 'MOCK_SECRET_KEY=' + secret, providerSecret, 'a'.repeat(200)] });
+    item('updated', 'local_shell_call', { status: 'in_progress', cmd: 'check state' });
+    item('completed', 'shell_command', { args: ['check', 'state'], exit_code: 2 });
+    item('completed', 'file_change', { changes: [{ path: 'src/a.ts' }, { path: 'src/b.ts' }] });
+    item('completed', 'patch_apply', { path: 'src/c.ts' });
+    item('updated', 'apply_patch', { path: 'src/d.ts' });
+    item('updated', 'agent_message', { phase: 'commentary', text: 'Progress\\n' + secret + ' ' + providerSecret + ' ' + 'a'.repeat(350) });
+    item('updated', 'reasoning', { summary: ['Reviewing', secret] });
+    item('started', 'mcp_tool_call', { server: 'repo', tool: 'lookup', arguments: { key: secret } });
+    item('completed', 'web_search', { query: 'Node docs' });
+    item('completed', 'tool_call', { name: 'inspect' });
+    emit('error', { message: 'Retrying ' + secret });
+    emit('turn.failed', { error: { message: 'Previous step failed ' + providerSecret } });
+    item('completed', 'agent_message', { text: 'progress-done' });
+    emit('turn.completed', { usage: { input_tokens: 20, output_tokens: 5 } });
     return;
   }
 
@@ -240,6 +268,90 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
 
   after(() => {
     rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  it('streams bounded, redacted Codex progress without changing the final report', async () => {
+    const secret = 'isolated-fixture-key'
+    const providerSecret = 'z!9'
+    const cfg = resolvePluginConfig({
+      codexBin: mockBin,
+      isolatedEnvKeys: ['MOCK_SECRET_KEY'],
+      providers: {
+        alt: { kind: 'custom_responses', envKey: 'MOCK_PROVIDER_KEY', baseUrl: 'https://example.test' },
+      },
+      env: {
+        MOCK_CODEX_MODE: 'progress',
+        MOCK_SECRET_KEY: secret,
+        MOCK_ECHO_SECRET: secret,
+        MOCK_PROVIDER_KEY: providerSecret,
+      },
+    })
+    const updates: RunProgressUpdate[] = []
+    const result = await executeSubcontract({
+      task: '检查进度', cwd: gitRepoDir, provider: 'alt',
+      onProgress(update) {
+        updates.push(update)
+        if (update.eventCount === 1) throw new Error('listener failed')
+      },
+    }, cfg)
+    assert.equal(result.ok, true)
+    assert.equal(result.dryRun, undefined)
+    assert.equal(result.output, 'progress-done')
+    assert.equal(result.route.provider, 'alt')
+    assert.deepEqual(updates.map((update) => update.stage), [
+      'thinking', 'thinking', 'running_command', 'running_command', 'thinking',
+      'editing', 'editing', 'editing', 'responding', 'thinking', 'tool_call', 'tool_call',
+      'tool_call', 'tool_call', 'tool_call', 'responding', 'finishing',
+    ])
+    assert.equal(updates[0]?.sessionId, VALID_UUID)
+    assert.equal(updates[0]?.activity?.kind, 'lifecycle')
+    assert.match(updates[2]?.activeCommand ?? '', /^test-tool \[REDACTED\]=\[REDACTED\] \[REDACTED\]/)
+    assert.ok((updates[2]?.activeCommand?.length ?? 0) <= 160)
+    assert.equal(updates[3]?.activeCommand, 'check state')
+    assert.equal(updates[4]?.activeCommand, null)
+    assert.match(updates[4]?.activity?.summary ?? '', /退出码 2/)
+    assert.match(updates[5]?.activity?.summary ?? '', /src\/a.ts.*src\/b.ts/)
+    assert.match(updates[8]?.phaseText ?? '', /^Progress \[REDACTED\]/)
+    assert.ok((updates[8]?.latestMessage?.length ?? 0) <= 300)
+    assert.ok((updates[8]?.activity?.summary.length ?? 0) <= 160)
+    assert.equal(updates[9]?.phaseText, 'Reviewing [REDACTED]')
+    assert.match(updates[10]?.activity?.summary ?? '', /lookup/)
+    assert.match(updates[11]?.activity?.summary ?? '', /Node docs/)
+    assert.equal(updates[13]?.activity?.kind, 'error')
+    assert.equal(updates[14]?.activity?.kind, 'error')
+    assert.deepEqual(updates.at(-1)?.usage, { input_tokens: 20, output_tokens: 5 })
+    assert.equal(updates.at(-1)?.commandsTotal, 1)
+    assert.equal(updates.at(-1)?.eventCount, 17)
+    assert.doesNotMatch(JSON.stringify(updates), /isolated-fixture-key|z!9|MOCK_SECRET_KEY|MOCK_PROVIDER_KEY/)
+  })
+
+  it('cancels live resume and review processes and preserves their dispatch route', { timeout: 10_000 }, async () => {
+    const cfg = resolvePluginConfig({
+      codexBin: mockBin,
+      env: { MOCK_CODEX_MODE: 'hang-after-event' },
+      disposeGraceMs: 100,
+    })
+    for (const [operation, start] of [
+      ['resume', (onProgress: NonNullable<Parameters<typeof startResumeExecution>[0]['onProgress']>) =>
+        startResumeExecution({ sessionId: VALID_UUID, feedback: '继续检查', cwd: gitRepoDir, onProgress }, cfg)],
+      ['review', (onProgress: NonNullable<Parameters<typeof startReviewExecution>[0]['onProgress']>) =>
+        startReviewExecution({ cwd: gitRepoDir, onProgress }, cfg)],
+    ] as const) {
+      let resolve!: (update: RunProgressUpdate) => void
+      const promise = new Promise<RunProgressUpdate>((done) => { resolve = done })
+      const handle = start(resolve)
+      try {
+        assert.equal(handle.route.provider, 'openai')
+        const update = await Promise.race([promise, handle.result.then(() => assert.fail('进程在发出进度前结束'))])
+        assert.equal(update.sessionId, VALID_UUID)
+      } finally {
+        await Promise.all([handle.cancel(), handle.cancel()])
+      }
+      const result = await handle.result
+      assert.equal(result.operation, operation)
+      assert.equal(result.errorType, 'cancelled')
+      assert.deepEqual(result.route, handle.route)
+    }
   })
 
   it('executes normal subcontract request with isolation flags and parses JSONL', async () => {

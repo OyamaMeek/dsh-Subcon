@@ -4,6 +4,8 @@ import {
   executeResume,
   executeReview,
   executeSubcontract,
+  startResumeExecution,
+  startReviewExecution,
   startSubcontractExecution,
 } from './runner.ts'
 import type { SubconRuntimeState } from './runtime-state.ts'
@@ -407,12 +409,19 @@ export function createSubconTools(
         if (args.dryRun || !runtimeState) {
           return executeSubcontract({ ...args, cwd, signal: exec?.signal }, cfg)
         }
-        const handle = startSubcontractExecution({ ...args, cwd, signal: exec?.signal }, cfg)
-        const runId = runtimeState.beginRun({
+        let runId: string | null = null
+        const handle = startSubcontractExecution({
+          ...args,
+          cwd,
+          signal: exec?.signal,
+          onProgress: (update) => { if (runId) runtimeState.updateRunProgress(runId, update) },
+        }, cfg)
+        runId = runtimeState.beginRun({
           channel: 'tool',
           operation: 'subcontract',
           taskPreview: args.task,
           cwd,
+          route: handle.route,
           cancel: () => handle.cancel(),
         })
         try {
@@ -521,15 +530,24 @@ export function createSubconTools(
         if (args.dryRun || !runtimeState) {
           return executeResume({ ...args, cwd, signal: exec?.signal }, cfg)
         }
-        const runId = runtimeState.beginRun({
+        let runId: string | null = null
+        const handle = startResumeExecution({
+          ...args,
+          cwd,
+          signal: exec?.signal,
+          onProgress: (update) => { if (runId) runtimeState.updateRunProgress(runId, update) },
+        }, cfg)
+        runId = runtimeState.beginRun({
           channel: 'tool',
           operation: 'resume',
           taskPreview: args.feedback,
           cwd,
+          route: handle.route,
+          cancel: () => handle.cancel(),
         })
         try {
-          const res = await executeResume({ ...args, cwd, signal: exec?.signal }, cfg)
-          if (!res.dryRun) runtimeState.finishRun(runId, res)
+          const res = await handle.result
+          runtimeState.finishRun(runId, res)
           return res
         } catch (err) {
           runtimeState.failRun(runId, err instanceof Error ? err.message : String(err))
@@ -621,15 +639,24 @@ export function createSubconTools(
         if (args.dryRun || !runtimeState) {
           return executeReview({ ...args, cwd, signal: exec?.signal }, cfg)
         }
-        const runId = runtimeState.beginRun({
+        let runId: string | null = null
+        const handle = startReviewExecution({
+          ...args,
+          cwd,
+          signal: exec?.signal,
+          onProgress: (update) => { if (runId) runtimeState.updateRunProgress(runId, update) },
+        }, cfg)
+        runId = runtimeState.beginRun({
           channel: 'tool',
           operation: 'review',
           taskPreview: `review(${args.mode ?? 'uncommitted'}${args.focus ? `: ${args.focus}` : ''})`,
           cwd,
+          route: handle.route,
+          cancel: () => handle.cancel(),
         })
         try {
-          const res = await executeReview({ ...args, cwd, signal: exec?.signal }, cfg)
-          if (!res.dryRun) runtimeState.finishRun(runId, res)
+          const res = await handle.result
+          runtimeState.finishRun(runId, res)
           return res
         } catch (err) {
           runtimeState.failRun(runId, err instanceof Error ? err.message : String(err))

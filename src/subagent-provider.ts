@@ -124,6 +124,7 @@ export class CodexSubconProvider implements SubagentProvider {
 
   start(request: ResolvedSubagentStartRequest): SubagentRun {
     const runId = `codex-subcon-${randomUUID()}`
+    let trackedId: string | null = null
 
     try {
       const prompt = extractSubagentPromptText(request.prompt)
@@ -133,44 +134,39 @@ export class CodexSubconProvider implements SubagentProvider {
           task: prompt,
           cwd: request.cwd,
           signal: request.signal,
+          onProgress: (update) => { if (trackedId) this.runtimeState?.updateRunProgress(trackedId, update) },
           ...(request.outputSchema ? { outputSchema: request.outputSchema, structuredOutput: true } : {}),
         },
         config,
       )
 
       if (this.runtimeState) {
-        this.runtimeState.beginRun({
+        trackedId = this.runtimeState.beginRun({
           runId,
           channel: 'subagent',
           operation: 'subcontract',
           taskPreview: prompt,
           cwd: request.cwd,
+          route: handle.route,
           cancel: () => handle.cancel(),
         })
       }
 
       const trackedResult = handle.result.then((execRes) => {
-        this.runtimeState?.finishRun(runId, execRes)
+        if (trackedId) this.runtimeState?.finishRun(trackedId, execRes)
         return toSubagentResult(execRes)
+      }, (err: unknown) => {
+        if (trackedId) this.runtimeState?.failRun(trackedId, err instanceof Error ? err.message : String(err))
+        throw err
       })
 
       return {
-        id: runId,
+        id: trackedId ?? runId,
         result: trackedResult,
         dispose: () => handle.cancel(),
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      if (this.runtimeState) {
-        this.runtimeState.beginRun({
-          runId,
-          channel: 'subagent',
-          operation: 'subcontract',
-          taskPreview: typeof request.prompt === 'string' ? request.prompt : '[subagent-request]',
-          cwd: request.cwd ?? '',
-        })
-        this.runtimeState.failRun(runId, message)
-      }
       return {
         id: runId,
         result: Promise.resolve({

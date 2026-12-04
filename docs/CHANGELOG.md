@@ -31,3 +31,13 @@
   - `npx --no-install tsc --noEmit` 在本机不可用（仓库无 `node_modules`，npx 拒绝临时安装 `tsc`），以 Node 26 原生类型剥离的 `node --test` 作为等价类型/行为验证路径。
 - **涉及文件**：`src/neutralize.ts`、`src/packager.ts`、`src/types.ts`、`src/config.ts`、`src/runtime-state.ts`、`src/runner.ts`、`src/index.ts`、`src/system-prompt.ts`、`src/client.js`、`test/neutralize.test.ts`、`test/packager.test.ts`、`README.md`、`docs/CHANGELOG.md`、`memory/progress.md`
 - **提交信息**：`6b31c9e` feat(subcon): outsource DSH subtasks to local Codex with neutralized framing（已推送 `origin/main`）
+
+## [2026-12-04 19:44] 实时 Codex 进度、全通道中止与本地 SSE
+
+- **需求/问题描述**：提供后端实时进度与本地推送，为三种外包工具及原生子代理接入中止能力。
+- **实际实现的功能与改动**：解析 Codex JSONL 并上报有界脱敏进度。运行记录保留最近 12 条活动和活跃任务的中止钩子，合并 200 ms 内同阶段的计数更新。本地 SSE 校验回环连接与同源请求，支持 20 个连接，发送初始快照和 25 秒心跳。设置沿用既有磁盘存储，运行记录保存在进程内。
+- **测试/验证**：`npm test` 43 项通过。独立 HTTP 检查验证 25 秒心跳及插件卸载关闭流。`git diff --check` 通过。全仓 `tsc --noEmit` 仅报告改动前基线可复现的 `src/neutralize.ts:156` TS4104。
+- **涉及文件**：`src/types.ts`、`src/jsonl.ts`、`src/redaction.ts`、`src/runner.ts`、`src/runtime-state.ts`、`src/tools.ts`、`src/subagent-provider.ts`、`src/web-api.ts`、`src/index.ts`、`test/runner.test.ts`、`test/web-ui.test.ts`、`memory/`、`docs/CHANGELOG.md`。
+- **Git 提交**：待提交。
+
+---

@@ -1,12 +1,42 @@
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, request, type IncomingMessage, type RequestOptions } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import vm from 'node:vm'
-import { apply, SubconRuntimeState, WEB_ROUTE_PREFIX } from '../src/index.ts'
-import type { DshContext, DshWebServerRoute } from '../src/types.ts'
+import { apply, CodexSubconProvider, createSubconTools, registerSubconWebApi, SubconRuntimeState, WEB_ROUTE_PREFIX } from '../src/index.ts'
+import type { CodexExecutionResult, DshContext, DshWebServerRoute, RunProgressUpdate } from '../src/types.ts'
+import type { TrackedRunRecord } from '../src/runtime-state.ts'
+
+const SESSION_ID = '01a2401d-076a-7501-b835-f3b7d1453716'
+const ROUTE = { slot: 'primary', provider: 'openai', tier: 'senior', model: null, effort: null } as const
+
+function openHttp(url: string, options: RequestOptions = {}): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    const req = request(url, { agent: false, signal: AbortSignal.timeout(8000), ...options }, resolve)
+    req.once('error', reject)
+    req.end()
+  })
+}
+
+async function* readSse(res: IncomingMessage) {
+  res.setEncoding('utf8')
+  let buffer = ''
+  for await (const chunk of res) {
+    buffer += String(chunk)
+    let boundary = buffer.indexOf('\n\n')
+    while (boundary >= 0) {
+      const frame = buffer.slice(0, boundary)
+      buffer = buffer.slice(boundary + 2)
+      assert.match(frame, /^event: runs\ndata: /)
+      yield JSON.parse(frame.slice('event: runs\ndata: '.length)) as { runs: TrackedRunRecord[]; serverTime: string }
+      boundary = buffer.indexOf('\n\n')
+    }
+  }
+}
 
 function createMockRequest(options: {
   readonly method: string
@@ -80,7 +110,20 @@ if (argv.includes('--version')) {
   process.stdout.write('codex-cli 0.173.0-ui-mock\\n');
   process.exit(0);
 }
-process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: '01a2401d-076a-7501-b835-f3b7d1453716' }) + '\\n');
+if (process.env.MOCK_UI_HOLD === 'yes') {
+  process.on('SIGTERM', () => {
+    process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'late-after-cancel' } }) + '\\n');
+    process.exit(0);
+  });
+}
+process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: '${SESSION_ID}' }) + '\\n');
+if (process.env.MOCK_UI_HOLD === 'yes') {
+  process.stdout.write(JSON.stringify({ type: 'item.started', item: {
+    type: 'command_execution', command: 'check WEB_TEST_SECRET=' + process.env.MOCK_UI_ECHO,
+  } }) + '\\n');
+  setInterval(() => {}, 1000);
+  return;
+}
 process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'UI_MOCK_OK' } }) + '\\n');
 process.exit(0);
 `
@@ -117,6 +160,7 @@ describe('runtime state persistence & web API security/lifecycle', () => {
     assert.equal(updated.config.defaultSandbox, 'danger-full-access')
     assert.equal(updated.config.providers.openai?.defaultModel, 'gpt-5.3-codex')
     assert.equal(existsSync(settingsPath), true)
+    state.beginRun({ channel: 'tool', operation: 'review', taskPreview: '进程内运行记录', cwd: tmpDir })
 
     // 重启后自动从磁盘恢复配置
     const reloaded = new SubconRuntimeState({
@@ -125,6 +169,7 @@ describe('runtime state persistence & web API security/lifecycle', () => {
     })
     assert.equal(reloaded.getConfig().defaultSandbox, 'danger-full-access')
     assert.equal(reloaded.getConfig().providers.openai?.defaultModel, 'gpt-5.3-codex')
+    assert.deepEqual(reloaded.listRuns(), [])
 
     // 拒绝通过面板修改非白名单敏感字段
     assert.throws(
@@ -243,24 +288,262 @@ describe('runtime state persistence & web API security/lifecycle', () => {
     await dispose()
     assert.equal(routes.size, 0)
   })
+
+  it('tracks route and live progress for all execution channels and cancels through the web API', { timeout: 15_000 }, async () => {
+    const state = new SubconRuntimeState({
+      baseRawConfig: {
+        codexBin: mockBin,
+        isolatedEnvKeys: ['WEB_TEST_SECRET'],
+        env: { MOCK_UI_HOLD: 'yes', MOCK_UI_ECHO: 'ui-fixture-secret', WEB_TEST_SECRET: 'ui-fixture-secret' },
+        disposeGraceMs: 100,
+      },
+      settingsFilePath: null,
+    })
+    const routes = new Map<string, DshWebServerRoute>()
+    const ctx: DshContext = { webServer: { register(route) { routes.set(route.path, route) } } }
+    const dispose = registerSubconWebApi(ctx, { state, getActiveChannels: () => ({ hasTools: true, hasSubagentProvider: true }) })
+    const signal = AbortSignal.timeout(10_000)
+    const tools = createSubconTools(ctx, state.getConfig(), { runtimeState: state, defineTool: (def) => def })
+    const execTool = (name: string, args: Record<string, string | boolean>) =>
+      tools.find((tool) => tool.name === name)!.execute({ cwd: process.cwd(), ...args }, { signal })
+    const provider = new CodexSubconProvider(state.getConfig(), state)
+    const channels = [
+      ['tool', 'subcontract', () => execTool('codex_subcontract', { task: '查看进度' })],
+      ['tool', 'resume', () => execTool('codex_subcontract_resume', { sessionId: SESSION_ID, feedback: '继续' })],
+      ['tool', 'review', () => execTool('codex_subcontract_review', { focus: '检查' })],
+      ['subagent', 'subcontract', () => provider.start({ cwd: process.cwd(), signal, prompt: '查看进度' }).result],
+    ] as const
+    const starting: TrackedRunRecord[] = []
+    const subscribe = state.subscribeRuns((runs) => {
+      if (runs[0]?.stage === 'starting') starting.push(runs[0])
+    })
+    try {
+      await assert.rejects(async () => execTool('codex_subcontract_resume', { sessionId: 'invalid', feedback: '继续' }), /UUID/)
+      await execTool('codex_subcontract_review', { dryRun: true })
+      assert.deepEqual(state.listRuns(), [])
+
+      for (const [channel, operation, start] of channels) {
+        let resolve!: (record: TrackedRunRecord) => void
+        const promise = new Promise<TrackedRunRecord>((done) => { resolve = done })
+        const unsubscribe = state.subscribeRuns((runs) => {
+          if (runs[0]?.stage === 'running_command') resolve(runs[0])
+        })
+        try {
+          const output = start()
+          const active = await Promise.race([promise, Promise.resolve(output).then(() => assert.fail('进程提前结束'))])
+          assert.equal(active.channel, channel)
+          assert.equal(active.operation, operation)
+          assert.equal(active.canCancel, true)
+          assert.equal(active.route?.provider, 'openai')
+          assert.equal(active.sessionId, SESSION_ID)
+          assert.equal(active.activeCommand, 'check [REDACTED]=[REDACTED]')
+          assert.equal(starting.at(-1)?.route?.provider, 'openai')
+          assert.equal(starting.at(-1)?.eventCount, 0)
+          const response = createMockResponse()
+          await routes.get(`${WEB_ROUTE_PREFIX}/cancel`)!.handler(
+            createMockRequest({ method: 'POST', body: { runId: active.runId } }), response.res,
+          )
+          const payload = (await response.wait()).json
+          assert.equal(payload.cancelled, true)
+          assert.equal(payload.runs[0]?.status, 'cancelled')
+          const result = await output
+          assert.equal(result.errorType ?? result.stopReason, channel === 'tool' ? 'cancelled' : 'aborted')
+          const finished = state.listRuns().find((run) => run.runId === active.runId)
+          assert.equal(finished?.status, 'cancelled')
+          assert.equal(finished?.canCancel, false)
+          assert.equal(finished?.activeCommand, null)
+          assert.equal(finished?.latestMessage ?? null, null)
+          assert.ok((finished?.eventCount ?? 0) >= 2)
+          assert.doesNotMatch(JSON.stringify(payload), /ui-fixture-secret|WEB_TEST_SECRET|late-after-cancel/)
+        } finally {
+          unsubscribe()
+        }
+      }
+    } finally {
+      subscribe()
+      await dispose?.()
+    }
+  })
+
+  it('authenticates and streams run snapshots over HTTP, releases client slots, and closes on unload', { timeout: 10_000 }, async (t) => {
+    const state = new SubconRuntimeState({
+      baseRawConfig: { isolatedEnvKeys: ['SSE_FIXTURE_KEY'], env: { SSE_FIXTURE_KEY: 'sse-fixture-secret' } },
+      settingsFilePath: null,
+    })
+    const routes = new Map<string, DshWebServerRoute>()
+    const ctx: DshContext = { webServer: { register(route) {
+      routes.set(route.path, route)
+      return () => { routes.delete(route.path) }
+    } } }
+    const dispose = registerSubconWebApi(ctx, { state, getActiveChannels: () => ({ hasTools: true, hasSubagentProvider: true }) })
+    let onDisconnect!: () => void
+    const disconnected = new Promise<void>((resolve) => { onDisconnect = resolve })
+    const server = createServer((req, res) => {
+      const route = routes.get(req.url ?? '')
+      if (!route) {
+        res.writeHead(404).end()
+        return
+      }
+      if (req.headers['x-test-disconnect']) res.once('close', onDisconnect)
+      void route.handler(req, res)
+    })
+    server.listen(0, '127.0.0.1')
+    t.after(async () => {
+      await dispose?.()
+      state.dispose()
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    })
+    await once(server, 'listening')
+    const address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    const url = `http://127.0.0.1:${address.port}${WEB_ROUTE_PREFIX}/events`
+
+    for (const [status, options] of [
+      [403, { headers: { host: 'outside.example' } }],
+      [403, { headers: { origin: 'https://outside.example' } }],
+      [403, { headers: { origin: `https://127.0.0.1:${address.port}` } }],
+      [405, { method: 'POST' }],
+    ] as const) {
+      const response = await openHttp(url, options)
+      response.resume()
+      assert.equal(response.statusCode, status)
+    }
+
+    const response = await openHttp(url, { headers: { origin: new URL(url).origin } })
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.headers['content-type'], 'text/event-stream; charset=utf-8')
+    assert.equal(response.headers['cache-control'], 'no-cache, no-transform')
+    assert.equal(response.headers.connection, 'keep-alive')
+    assert.equal(response.headers['x-accel-buffering'], 'no')
+    const stream = readSse(response)
+    const initial = (await stream.next()).value
+    assert.ok(initial && Number.isFinite(Date.parse(initial.serverTime)))
+    assert.deepEqual(initial.runs, [])
+
+    const runId = state.beginRun({ channel: 'tool', operation: 'review', taskPreview: '检查', cwd: tmpDir, route: ROUTE })
+    assert.equal((await stream.next()).value?.runs[0]?.stage, 'starting')
+    const at = new Date().toISOString()
+    state.updateRunProgress(runId, {
+      stage: 'running_command', phaseText: '检查 SSE_FIXTURE_KEY=sse-fixture-secret', eventCount: 1, commandsTotal: 0,
+      activeCommand: 'check sse-fixture-secret',
+      latestMessage: 'sse-fixture-secret',
+      activity: { at, stage: 'running_command', kind: 'command', summary: 'check sse-fixture-secret' },
+    })
+    const progress = (await stream.next()).value
+    assert.equal(progress?.runs[0]?.activeCommand, 'check [REDACTED]')
+    assert.doesNotMatch(JSON.stringify(progress), /sse-fixture-secret|SSE_FIXTURE_KEY/)
+    const result: CodexExecutionResult = {
+      ok: true, operation: 'review', cwd: tmpDir, exitCode: 0, elapsedSec: 1, sessionId: SESSION_ID,
+      output: '完成', usage: null, eventCount: 2, commandsTotal: 1,
+      route: ROUTE, sandbox: 'read-only', isolated: true, ephemeral: true,
+    }
+    state.finishRun(runId, result)
+    const finished = (await stream.next()).value?.runs[0]
+    assert.equal(finished?.status, 'completed')
+    assert.equal(finished?.activeCommand, null)
+    assert.equal(finished?.latestMessage, '[REDACTED]')
+
+    const clients = await Promise.all(Array.from({ length: 19 }, (_, index) =>
+      openHttp(url, index === 0 ? { headers: { 'x-test-disconnect': 'yes' } } : {})))
+    assert.ok(clients.every((client) => client.statusCode === 200))
+    const overLimit = await openHttp(url)
+    overLimit.resume()
+    assert.equal(overLimit.statusCode, 429)
+    clients[0]!.destroy()
+    await disconnected
+    const replacement = await openHttp(url)
+    assert.equal(replacement.statusCode, 200)
+
+    const ends = [...clients.slice(1), replacement].map((client) => {
+      const end = once(client, 'end')
+      client.resume()
+      return end
+    })
+    await dispose?.()
+    assert.equal((await stream.next()).done, true)
+    await Promise.all(ends)
+    assert.equal(routes.size, 0)
+  })
+
+  it('coalesces unchanged stages, bounds recent activities, and ignores updates after termination', async () => {
+    const state = new SubconRuntimeState({ baseRawConfig: {}, settingsFilePath: null })
+    const snapshots: (readonly TrackedRunRecord[])[] = []
+    state.subscribeRuns(() => { throw new Error('failed listener') })
+    const unsubscribe = state.subscribeRuns((runs) => snapshots.push(runs))
+    const runId = state.beginRun({ channel: 'tool', operation: 'review', taskPreview: '检查', cwd: tmpDir })
+    const progress: RunProgressUpdate = { stage: 'thinking', phaseText: '推理中', eventCount: 1, commandsTotal: 0 }
+    state.updateRunProgress(runId, progress)
+    assert.equal(snapshots.length, 2)
+    state.updateRunProgress(runId, { ...progress, eventCount: 2 })
+    state.updateRunProgress(runId, { ...progress, eventCount: 3 })
+    assert.equal(snapshots.length, 2)
+    await delay(240)
+    assert.equal(snapshots.length, 3)
+    assert.equal(snapshots.at(-1)?.[0]?.eventCount, 3)
+    assert.ok((state.listRuns()[0]?.elapsedSec ?? 0) >= 0.2)
+
+    for (let i = 1; i <= 15; i += 1) {
+      const activity = { at: new Date().toISOString(), stage: 'thinking', kind: 'message', summary: `活动 ${i}` } as const
+      state.updateRunProgress(runId, { ...progress, eventCount: i + 3, activity })
+      state.updateRunProgress(runId, { ...progress, eventCount: i + 3, activity })
+    }
+    assert.equal(snapshots.length, 18)
+    const activities = state.listRuns()[0]?.recentActivities
+    assert.equal(activities?.length, 12)
+    assert.equal(activities?.[0]?.summary, '活动 4')
+    assert.notEqual(activities, state.listRuns()[0]?.recentActivities)
+    state.failRun(runId, '执行失败')
+    state.updateRunProgress(runId, { ...progress, eventCount: 999 })
+    assert.equal(state.listRuns()[0]?.eventCount, 18)
+    assert.equal(state.listRuns()[0]?.status, 'failed')
+    assert.equal(state.listRuns()[0]?.recentActivities?.at(-1)?.kind, 'error')
+    assert.equal(snapshots.length, 19)
+    assert.equal(state.clearFinishedRuns(), 1)
+    assert.deepEqual(snapshots.at(-1), [])
+    unsubscribe()
+    state.dispose()
+  })
+
+  it('retains all live cancellation hooks beyond the history limit and coalesces concurrent cancels', async () => {
+    const state = new SubconRuntimeState({ baseRawConfig: {}, settingsFilePath: null })
+    let cancelCalls = 0
+    const oldest = state.beginRun({
+      channel: 'tool', operation: 'review', taskPreview: '检查', cwd: tmpDir,
+      cancel: async () => {
+        cancelCalls += 1
+        await delay(10)
+      },
+    })
+    for (let i = 0; i < 30; i += 1) {
+      state.beginRun({ channel: 'tool', operation: 'review', taskPreview: '检查', cwd: tmpDir })
+    }
+    assert.equal(state.listRuns().length, 31)
+    assert.deepEqual(await Promise.all([state.cancelRun(oldest), state.cancelRun(oldest)]), [true, true])
+    assert.equal(cancelCalls, 1)
+    state.failRun(oldest, '执行失败')
+    assert.equal(state.listRuns().length, 30)
+    assert.equal(await state.cancelRun(oldest), false)
+  })
 })
 
 describe('browser client bundle (src/client.js)', () => {
   it('loads through window.__ModuleLoader__ and registers all 3 DSH plugin manager slots cleanly', () => {
     const clientSource = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
-    let registeredBundle: { id: string; factory: (req: (id: string) => any) => any } | null = null
+    const registration: { bundle?: { id: string; factory: (req: (id: string) => any) => any } } = {}
 
     const sandbox = {
       window: {
         __ModuleLoader__: {
           load(entry: { id: string; factory: (req: (id: string) => any) => any }) {
-            registeredBundle = entry
+            registration.bundle = entry
           },
         },
       },
     }
 
     vm.runInNewContext(clientSource, sandbox, { filename: 'src/client.js' })
+    const registeredBundle = registration.bundle
     assert.ok(registeredBundle)
     assert.equal(registeredBundle.id, 'dsh-subcon')
 

@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import os from 'node:os'
 import path from 'node:path'
 import { resolvePluginConfig } from './config.ts'
-import { collectSecrets, redactRawText } from './redaction.ts'
+import { boundedProgressUsage } from './jsonl.ts'
+import { collectProgressSecrets, redactRawText } from './redaction.ts'
 import type {
   CodexExecutionResult,
   DshSubconConfig,
@@ -11,6 +12,9 @@ import type {
   ErrorType,
   HybridStrategy,
   ResolvedPluginConfig,
+  RunActivityEntry,
+  RunProgressStage,
+  RunProgressUpdate,
   SandboxMode,
   UsageSummary,
   WebSearchMode,
@@ -18,6 +22,8 @@ import type {
 } from './types.ts'
 
 const MAX_TRACKED_RUNS = 30
+const MAX_RECENT_ACTIVITIES = 12
+const PROGRESS_NOTIFY_INTERVAL_MS = 200
 const PREVIEW_LIMIT = 400
 
 /**
@@ -59,7 +65,15 @@ export interface TrackedRunRecord {
   readonly elapsedSec?: number
   readonly sessionId?: string | null
   readonly route?: CodexExecutionResult['route']
+  readonly stage?: RunProgressStage
+  readonly phaseText?: string
+  readonly lastEventAt?: string
+  readonly eventCount?: number
   readonly commandsTotal?: number
+  readonly activeCommand?: string | null
+  readonly latestMessage?: string | null
+  readonly recentActivities?: readonly RunActivityEntry[]
+  readonly canCancel?: boolean
   readonly usage?: UsageSummary | null
   readonly outputPreview?: string
   readonly errorType?: ErrorType
@@ -111,11 +125,30 @@ function sanitizeOverrides(raw: unknown): UiRuntimeOverrides {
   return out as UiRuntimeOverrides
 }
 
-function clipPreview(text: string, secrets: readonly string[]): string {
+function clipPreview(text: string, secrets: readonly string[], limit = PREVIEW_LIMIT): string {
   const safe = redactRawText(text.trim(), secrets)
-  if (safe.length <= PREVIEW_LIMIT) return safe
-  return `${safe.slice(0, PREVIEW_LIMIT)}…`
+  return safe.length <= limit ? safe : `${safe.slice(0, limit - 1)}…`
 }
+
+function clipRoute(route: CodexExecutionResult['route'], secrets: readonly string[]): CodexExecutionResult['route'] {
+  return {
+    slot: route.slot,
+    tier: route.tier,
+    effort: route.effort,
+    provider: clipPreview(route.provider, secrets, 160),
+    model: route.model === null ? null : clipPreview(route.model, secrets, 160),
+  }
+}
+
+function elapsedSince(startedAt: string, now: number): number {
+  return Math.max(0, Math.round((now - Date.parse(startedAt)) / 10) / 100)
+}
+
+function appendActivity(run: TrackedRunRecord, activity: RunActivityEntry): readonly RunActivityEntry[] {
+  return [...(run.recentActivities ?? []), activity].slice(-MAX_RECENT_ACTIVITIES)
+}
+
+type RunListener = (runs: readonly TrackedRunRecord[]) => void
 
 export interface RuntimeStateOptions {
   readonly baseRawConfig: DshSubconConfig
@@ -132,6 +165,9 @@ export class SubconRuntimeState {
   private effectiveConfig: ResolvedPluginConfig
   private readonly runs: TrackedRunRecord[] = []
   private readonly cancelHooks = new Map<string, () => Promise<void>>()
+  private readonly pendingCancellations = new Map<string, Promise<void>>()
+  private readonly runListeners = new Set<RunListener>()
+  private notifyTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(options: RuntimeStateOptions) {
     this.baseRawConfig = { ...options.baseRawConfig }
@@ -246,84 +282,173 @@ export class SubconRuntimeState {
     readonly operation: 'subcontract' | 'resume' | 'review'
     readonly taskPreview: string
     readonly cwd: string
+    readonly route?: CodexExecutionResult['route']
     readonly cancel?: () => Promise<void>
   }): string {
-    const runId = params.runId ?? `run-${randomUUID().slice(0, 12)}`
-    const secrets = collectSecrets(this.effectiveConfig)
+    const secrets = collectProgressSecrets(this.effectiveConfig)
+    const runId = params.runId && clipPreview(params.runId, secrets, 160) === params.runId
+      ? params.runId
+      : `run-${randomUUID().slice(0, 12)}`
+    if (this.runs.some((run) => run.runId === runId) || this.pendingCancellations.has(runId)) {
+      throw new Error('dsh-subcon: 运行记录 ID 已存在。')
+    }
+    const at = new Date().toISOString()
     const record: TrackedRunRecord = {
       runId,
       channel: params.channel,
       operation: params.operation,
       status: 'running',
       taskPreview: clipPreview(params.taskPreview, secrets),
-      cwd: params.cwd,
-      startedAt: new Date().toISOString(),
+      cwd: clipPreview(params.cwd, secrets, 4096),
+      route: params.route && clipRoute(params.route, secrets),
+      startedAt: at,
+      lastEventAt: at,
+      stage: 'starting',
+      phaseText: '已启动 Codex，等待首条响应…',
+      eventCount: 0,
+      commandsTotal: 0,
+      activeCommand: null,
+      latestMessage: null,
+      recentActivities: [{ at, stage: 'starting', kind: 'lifecycle', summary: `已派发给 Codex（${params.operation}）` }],
+      canCancel: Boolean(params.cancel),
     }
     this.runs.unshift(record)
-    if (this.runs.length > MAX_TRACKED_RUNS) {
-      const removed = this.runs.splice(MAX_TRACKED_RUNS)
-      for (const item of removed) {
-        this.cancelHooks.delete(item.runId)
-      }
-    }
+    this.trimFinishedRuns()
     if (params.cancel) {
       this.cancelHooks.set(runId, params.cancel)
     }
+    this.notifyRuns()
     return runId
   }
 
-  attachCancelHook(runId: string, cancel: () => Promise<void>): void {
-    if (this.runs.some((r) => r.runId === runId && r.status === 'running')) {
-      this.cancelHooks.set(runId, cancel)
+  private trimFinishedRuns(): void {
+    for (let i = this.runs.length - 1; i >= 0 && this.runs.length > MAX_TRACKED_RUNS; i -= 1) {
+      if (this.runs[i]?.status !== 'running') this.runs.splice(i, 1)
     }
   }
 
+  attachCancelHook(runId: string, cancel: () => Promise<void>): void {
+    const idx = this.runs.findIndex((run) => run.runId === runId)
+    const run = this.runs[idx]
+    if (run?.status !== 'running') return
+    this.cancelHooks.set(runId, cancel)
+    if (!run.canCancel) {
+      this.runs[idx] = { ...run, canCancel: true }
+      this.notifyRuns()
+    }
+  }
+
+  updateRunProgress(runId: string, update: RunProgressUpdate): void {
+    const idx = this.runs.findIndex((run) => run.runId === runId)
+    const prev = this.runs[idx]
+    if (prev?.status !== 'running') return
+    const secrets = collectProgressSecrets(this.effectiveConfig)
+    const now = Date.now()
+    const lastEventAt = new Date(now).toISOString()
+    const activity = update.activity && {
+      at: clipPreview(update.activity.at, secrets, 40),
+      kind: update.activity.kind,
+      stage: update.activity.stage,
+      summary: clipPreview(update.activity.summary, secrets, 160),
+    }
+    const last = prev.recentActivities?.at(-1)
+    const added = activity && (last?.stage !== activity.stage || last.kind !== activity.kind || last.summary !== activity.summary)
+    this.runs[idx] = {
+      ...prev,
+      stage: update.stage,
+      phaseText: clipPreview(update.phaseText, secrets, 200),
+      lastEventAt,
+      elapsedSec: elapsedSince(prev.startedAt, now),
+      eventCount: update.eventCount,
+      commandsTotal: update.commandsTotal,
+      activeCommand: typeof update.activeCommand === 'string' ? clipPreview(update.activeCommand, secrets, 160)
+        : update.activeCommand === null ? null : prev.activeCommand,
+      latestMessage: typeof update.latestMessage === 'string' ? clipPreview(update.latestMessage, secrets, 300)
+        : update.latestMessage === null ? null : prev.latestMessage,
+      sessionId: typeof update.sessionId === 'string' ? clipPreview(update.sessionId, secrets, 160)
+        : update.sessionId === null ? null : prev.sessionId,
+      usage: update.usage === undefined ? prev.usage : boundedProgressUsage(update.usage),
+      recentActivities: activity && added ? appendActivity(prev, activity) : prev.recentActivities,
+    }
+    this.notifyRuns(prev.stage !== update.stage || Boolean(added))
+  }
+
   finishRun(runId: string, result: CodexExecutionResult): void {
-    this.cancelHooks.delete(runId)
     const idx = this.runs.findIndex((r) => r.runId === runId)
-    if (idx === -1) return
-    const prev = this.runs[idx]!
-    const secrets = collectSecrets(this.effectiveConfig)
-    const status: TrackedRunStatus = result.ok
+    const prev = this.runs[idx]
+    if (prev?.status !== 'running') return
+    const secrets = collectProgressSecrets(this.effectiveConfig)
+    const status = result.ok
       ? 'completed'
       : result.errorType === 'cancelled'
         ? 'cancelled'
         : 'failed'
-    this.runs[idx] = {
-      ...prev,
-      status,
-      finishedAt: new Date().toISOString(),
+    this.completeRun(idx, prev, status, {
       elapsedSec: result.elapsedSec,
-      sessionId: result.sessionId,
-      route: result.route,
-      commandsTotal: result.commandsTotal,
-      usage: result.usage,
+      sessionId: result.sessionId === null ? prev.sessionId ?? null : clipPreview(result.sessionId, secrets, 160),
+      route: clipRoute(result.route, secrets),
+      eventCount: Math.max(prev.eventCount ?? 0, result.eventCount),
+      commandsTotal: Math.max(prev.commandsTotal ?? 0, result.commandsTotal),
+      usage: boundedProgressUsage(result.usage) ?? prev.usage ?? null,
       outputPreview: result.output ? clipPreview(result.output, secrets) : undefined,
       errorType: result.errorType,
       hint: result.hint ? clipPreview(result.hint, secrets) : undefined,
-    }
+    })
   }
 
   failRun(runId: string, message: string): void {
-    this.cancelHooks.delete(runId)
     const idx = this.runs.findIndex((r) => r.runId === runId)
-    if (idx === -1) return
-    const prev = this.runs[idx]!
-    const secrets = collectSecrets(this.effectiveConfig)
+    const prev = this.runs[idx]
+    if (prev?.status !== 'running') return
+    this.completeRun(idx, prev, 'failed', {
+      errorType: 'execution_error',
+      hint: clipPreview(message, collectProgressSecrets(this.effectiveConfig)),
+    })
+  }
+
+  private completeRun(
+    idx: number,
+    prev: TrackedRunRecord,
+    status: Exclude<TrackedRunStatus, 'running'>,
+    fields: Partial<TrackedRunRecord>,
+  ): void {
+    const now = Date.now()
+    const at = new Date(now).toISOString()
+    const summary = status === 'completed' ? 'Codex 执行完成' : status === 'cancelled' ? 'Codex 执行已取消' : 'Codex 执行失败'
+    this.cancelHooks.delete(prev.runId)
     this.runs[idx] = {
       ...prev,
-      status: 'failed',
-      finishedAt: new Date().toISOString(),
-      errorType: 'execution_error',
-      hint: clipPreview(message, secrets),
+      elapsedSec: elapsedSince(prev.startedAt, now),
+      ...fields,
+      status,
+      stage: 'finishing',
+      phaseText: summary,
+      finishedAt: at,
+      lastEventAt: at,
+      canCancel: false,
+      activeCommand: null,
+      recentActivities: appendActivity(prev, { at, stage: 'finishing', kind: status === 'failed' ? 'error' : 'lifecycle', summary }),
     }
+    this.trimFinishedRuns()
+    this.notifyRuns()
   }
 
   async cancelRun(runId: string): Promise<boolean> {
     const hook = this.cancelHooks.get(runId)
     if (!hook) return false
-    await hook()
-    return true
+    const existing = this.pendingCancellations.get(runId)
+    if (existing) {
+      await existing
+      return true
+    }
+    const pending = Promise.resolve().then(hook)
+    this.pendingCancellations.set(runId, pending)
+    try {
+      await pending
+      return true
+    } finally {
+      this.pendingCancellations.delete(runId)
+    }
   }
 
   clearFinishedRuns(): number {
@@ -334,11 +459,53 @@ export class SubconRuntimeState {
         removed += 1
       }
     }
+    if (removed > 0) this.notifyRuns()
     return removed
   }
 
   listRuns(): readonly TrackedRunRecord[] {
-    return this.runs.map((r) => ({ ...r }))
+    const now = Date.now()
+    return this.runs.map((run) => ({
+      ...run,
+      elapsedSec: run.status === 'running' ? elapsedSince(run.startedAt, now) : run.elapsedSec,
+      route: run.route && { ...run.route },
+      usage: run.usage && { ...run.usage },
+      recentActivities: run.recentActivities?.map((activity) => ({ ...activity })),
+    }))
+  }
+
+  subscribeRuns(listener: RunListener): () => void {
+    this.runListeners.add(listener)
+    return () => {
+      this.runListeners.delete(listener)
+      if (this.runListeners.size === 0) this.clearNotifyTimer()
+    }
+  }
+
+  dispose(): void {
+    this.runListeners.clear()
+    this.clearNotifyTimer()
+  }
+
+  private clearNotifyTimer(): void {
+    clearTimeout(this.notifyTimer)
+    this.notifyTimer = undefined
+  }
+
+  private notifyRuns(immediate = true): void {
+    if (this.runListeners.size === 0) return
+    if (!immediate) {
+      if (!this.notifyTimer) {
+        this.notifyTimer = setTimeout(() => this.notifyRuns(), PROGRESS_NOTIFY_INTERVAL_MS)
+        this.notifyTimer.unref?.()
+      }
+      return
+    }
+    this.clearNotifyTimer()
+    for (const listener of [...this.runListeners]) {
+      if (!this.runListeners.has(listener)) continue
+      try { listener(this.listRuns()) } catch {}
+    }
   }
 
   /**

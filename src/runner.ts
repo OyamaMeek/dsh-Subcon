@@ -32,7 +32,7 @@ import {
   packageStructuredReviewPrompt,
   packageSubcontractPrompt,
 } from './packager.ts'
-import { collectSecrets, redactRawText, redactText, redactValue } from './redaction.ts'
+import { collectProgressSecrets, collectSecrets, redactRawText, redactText, redactValue } from './redaction.ts'
 import { validateAgainstJsonSchema } from './schema-validator.ts'
 import type {
   CodexDryRunResult,
@@ -44,6 +44,7 @@ import type {
   ResumeRequest,
   ReviewMode,
   ReviewRequest,
+  RunProgressUpdate,
   SandboxMode,
   SubcontractRequest,
   TaskType,
@@ -58,6 +59,7 @@ const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 
 export interface RunningExecutionHandle {
   readonly result: Promise<CodexExecutionResult>
+  readonly route: CodexExecutionResult['route']
   cancel(): Promise<void>
 }
 
@@ -240,6 +242,7 @@ interface SubprocessRunParams {
   readonly firstEventTimeoutSec: number
   readonly maxTotalTimeoutSec: number
   readonly signal?: AbortSignal
+  readonly onProgress?: (update: RunProgressUpdate) => void
 }
 
 function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle {
@@ -261,6 +264,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
     firstEventTimeoutSec,
     maxTotalTimeoutSec,
     signal,
+    onProgress,
   } = params
 
   const secrets = collectSecrets(config)
@@ -298,6 +302,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
     }
     return {
       result: Promise.resolve(abortedResult),
+      route: routeView,
       cancel: async () => {},
     }
   }
@@ -310,6 +315,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
     | null = null
   let terminationPromise: Promise<void> | null = null
   let forceSettleAfterKill: (() => void) | null = null
+  let forceSettleTimer: ReturnType<typeof setTimeout> | undefined
 
   const stopTimer = () => {
     if (timer) {
@@ -332,9 +338,10 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
     const targetChild = child
     terminationPromise = killProcessTree(targetChild, config.disposeGraceMs).finally(() => {
       // 若进程组已清理完毕但底层管道仍未触发 close，主动销毁管道并完成结算
-      setTimeout(() => {
-        forceSettleAfterKill?.()
-      }, 150).unref?.()
+      if (forceSettleAfterKill) {
+        forceSettleTimer = setTimeout(forceSettleAfterKill, 150)
+        forceSettleTimer.unref?.()
+      }
     })
     return terminationPromise
   }
@@ -345,9 +352,10 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
     let validEventsSeen = 0
     let settled = false
 
-    const aggregator = new JsonlStreamAggregator()
+    const aggregator = new JsonlStreamAggregator(collectProgressSecrets(config, secrets))
     let rawStdoutTail = ''
     let stdoutBuffer = ''
+    let discardStdoutLine = false
     let stderrBuffer = ''
 
     const childEnv = buildSubprocessEnv(config, route)
@@ -383,6 +391,9 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
     const finalize = (exitCode: number, spawnError?: Error) => {
       if (settled) return
       settled = true
+      child = null
+      forceSettleAfterKill = null
+      clearTimeout(forceSettleTimer)
       stopTimer()
       signal?.removeEventListener('abort', onAbort)
 
@@ -597,6 +608,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
     }
 
     const handleStdoutLine = (line: string) => {
+      if (settled || terminationState || line.length > STDOUT_LINE_BUFFER_LIMIT) return
       const trimmed = line.trim()
       if (!trimmed) return
       let evt: Record<string, unknown> | null = null
@@ -637,7 +649,10 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
           }
         }
         const safeEvt = redactValue(evt, secrets)
-        aggregator.ingest(safeEvt, decodedAgent)
+        const update = aggregator.ingest(safeEvt, decodedAgent)
+        if (onProgress) {
+          try { onProgress(update) } catch {}
+        }
       } else {
         const safeLine = redactRawText(line, secrets)
         rawStdoutTail = `${rawStdoutTail}${safeLine}\n`.slice(-RAW_OUTPUT_LIMIT)
@@ -672,19 +687,19 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
 
     child.stdout?.setEncoding('utf8')
     child.stdout?.on('data', (chunk: string) => {
+      if (settled || terminationState) return
       stdoutBuffer += chunk
       let idx = stdoutBuffer.indexOf('\n')
       while (idx !== -1) {
-        const line = stdoutBuffer.slice(0, idx)
+        if (!discardStdoutLine) handleStdoutLine(stdoutBuffer.slice(0, idx))
+        discardStdoutLine = false
         stdoutBuffer = stdoutBuffer.slice(idx + 1)
-        handleStdoutLine(line)
         idx = stdoutBuffer.indexOf('\n')
       }
-      // 防止超长无换行 stdout 导致无限内存增长
-      if (stdoutBuffer.length > STDOUT_LINE_BUFFER_LIMIT) {
-        const safeFlush = redactRawText(stdoutBuffer.slice(0, -RAW_OUTPUT_LIMIT), secrets)
-        rawStdoutTail = `${rawStdoutTail}${safeFlush}`.slice(-RAW_OUTPUT_LIMIT)
-        stdoutBuffer = stdoutBuffer.slice(-RAW_OUTPUT_LIMIT)
+      // 超长行整体丢弃，避免截断后的 JSONL 片段绕过脱敏进入输出预览。
+      if (discardStdoutLine || stdoutBuffer.length > STDOUT_LINE_BUFFER_LIMIT) {
+        discardStdoutLine = true
+        stdoutBuffer = ''
         lastActivityMs = performance.now()
       }
     })
@@ -751,6 +766,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
 
   return {
     result: resultPromise,
+    route: routeView,
     cancel: async () => {
       await initiateTermination({ kind: 'cancelled' })
       await resultPromise
@@ -758,20 +774,24 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
   }
 }
 
-function redactDryRunPreview(
-  dry: CodexDryRunResult,
-  config: ResolvedPluginConfig,
-): CodexDryRunResult {
-  const secrets = collectSecrets(config)
-  if (secrets.length === 0) return dry
+function previewExecution(plan: SubprocessRunParams): CodexDryRunResult {
+  const secrets = collectSecrets(plan.config)
   return {
-    ...dry,
-    argv: dry.argv.map((arg) => redactRawText(arg, secrets)),
-    prompt: dry.prompt !== null ? redactRawText(dry.prompt, secrets) : null,
+    ok: true,
+    dryRun: true,
+    operation: plan.operation,
+    cwd: plan.cwd,
+    argv: plan.argv.map((arg) => redactRawText(arg, secrets)),
+    prompt: plan.stdinText !== null ? redactRawText(plan.stdinText, secrets) : null,
+    route: makeRouteView(plan.route),
+    sandbox: plan.sandbox,
+    isolated: plan.isolated,
+    ephemeral: plan.ephemeral,
+    structuredOutput: plan.parseStructured,
   }
 }
 
-function prepareSubcontractPlan(req: SubcontractRequest, config: ResolvedPluginConfig) {
+function prepareSubcontractPlan(req: SubcontractRequest, config: ResolvedPluginConfig): SubprocessRunParams {
   const task = req.task.trim()
   if (!task) {
     throw new Error('dsh-subcon: 参数 task 不能为空。')
@@ -903,20 +923,24 @@ function prepareSubcontractPlan(req: SubcontractRequest, config: ResolvedPluginC
     })
 
     return {
+      operation: 'subcontract',
       cwd,
       route,
+      config,
       sandbox,
-      isolationMode,
+      isolated: isolationMode,
       ephemeral,
-      wantStructured,
+      parseStructured: wantStructured,
       expectedSchema,
-      prompt,
+      stdinText: prompt,
       argv,
       outputFile,
       cleanupDir,
       idleTimeoutSec,
       firstEventTimeoutSec,
       maxTotalTimeoutSec,
+      signal: req.signal,
+      onProgress: req.onProgress,
     }
   } catch (err) {
     if (cleanupDir) {
@@ -934,77 +958,21 @@ export function startSubcontractExecution(
   req: SubcontractRequest,
   config: ResolvedPluginConfig,
 ): RunningExecutionHandle {
-  const plan = prepareSubcontractPlan({ ...req, dryRun: false }, config)
-  return runCodexSubprocess({
-    operation: 'subcontract',
-    argv: plan.argv,
-    cwd: plan.cwd,
-    stdinText: plan.prompt,
-    outputFile: plan.outputFile,
-    cleanupDir: plan.cleanupDir,
-    parseStructured: plan.wantStructured,
-    expectedSchema: plan.expectedSchema,
-    sandbox: plan.sandbox,
-    isolated: plan.isolationMode,
-    ephemeral: plan.ephemeral,
-    route: plan.route,
-    config,
-    idleTimeoutSec: plan.idleTimeoutSec,
-    firstEventTimeoutSec: plan.firstEventTimeoutSec,
-    maxTotalTimeoutSec: plan.maxTotalTimeoutSec,
-    signal: req.signal,
-  })
+  return runCodexSubprocess(prepareSubcontractPlan({ ...req, dryRun: false }, config))
 }
 
 export async function executeSubcontract(
   req: SubcontractRequest,
   config: ResolvedPluginConfig,
 ): Promise<CodexRunResponse> {
-  const plan = prepareSubcontractPlan(req, config)
-  if (req.dryRun) {
-    return redactDryRunPreview(
-      {
-        ok: true,
-        dryRun: true,
-        operation: 'subcontract',
-        cwd: plan.cwd,
-        argv: plan.argv,
-        prompt: plan.prompt,
-        route: makeRouteView(plan.route),
-        sandbox: plan.sandbox,
-        isolated: plan.isolationMode,
-        ephemeral: plan.ephemeral,
-        structuredOutput: plan.wantStructured,
-      },
-      config,
-    )
-  }
-  const handle = runCodexSubprocess({
-    operation: 'subcontract',
-    argv: plan.argv,
-    cwd: plan.cwd,
-    stdinText: plan.prompt,
-    outputFile: plan.outputFile,
-    cleanupDir: plan.cleanupDir,
-    parseStructured: plan.wantStructured,
-    expectedSchema: plan.expectedSchema,
-    sandbox: plan.sandbox,
-    isolated: plan.isolationMode,
-    ephemeral: plan.ephemeral,
-    route: plan.route,
-    config,
-    idleTimeoutSec: plan.idleTimeoutSec,
-    firstEventTimeoutSec: plan.firstEventTimeoutSec,
-    maxTotalTimeoutSec: plan.maxTotalTimeoutSec,
-    signal: req.signal,
-  })
-  return handle.result
+  if (req.dryRun) return previewExecution(prepareSubcontractPlan(req, config))
+  return startSubcontractExecution(req, config).result
 }
 
-export async function executeResume(
+function prepareResumePlan(
   req: ResumeRequest,
   config: ResolvedPluginConfig,
-): Promise<CodexRunResponse> {
+): SubprocessRunParams {
   const sessionId = req.sessionId.trim()
   if (!sessionId) {
     throw new Error('dsh-subcon: 参数 sessionId 不能为空（请先在初次外包时设置 persistSession=true 获取）。')
@@ -1125,26 +1093,7 @@ export async function executeResume(
     throw err
   }
 
-  if (req.dryRun) {
-    return redactDryRunPreview(
-      {
-        ok: true,
-        dryRun: true,
-        operation: 'resume',
-        cwd,
-        argv,
-        prompt,
-        route: makeRouteView(route),
-        sandbox,
-        isolated: isolationMode,
-        ephemeral: false,
-        structuredOutput: wantStructured,
-      },
-      config,
-    )
-  }
-
-  const handle = runCodexSubprocess({
+  return {
     operation: 'resume',
     argv,
     cwd,
@@ -1162,14 +1111,29 @@ export async function executeResume(
     firstEventTimeoutSec,
     maxTotalTimeoutSec,
     signal: req.signal,
-  })
-  return handle.result
+    onProgress: req.onProgress,
+  }
 }
 
-export async function executeReview(
-  req: ReviewRequest,
+export function startResumeExecution(
+  req: ResumeRequest,
+  config: ResolvedPluginConfig,
+): RunningExecutionHandle {
+  return runCodexSubprocess(prepareResumePlan({ ...req, dryRun: false }, config))
+}
+
+export async function executeResume(
+  req: ResumeRequest,
   config: ResolvedPluginConfig,
 ): Promise<CodexRunResponse> {
+  if (req.dryRun) return previewExecution(prepareResumePlan(req, config))
+  return startResumeExecution(req, config).result
+}
+
+function prepareReviewPlan(
+  req: ReviewRequest,
+  config: ResolvedPluginConfig,
+): SubprocessRunParams {
   const cwd = validateCwd(req.cwd)
   const probeEnv = buildIsolatedProbeEnv(config)
   if (!isGitRepo(cwd, probeEnv)) {
@@ -1311,26 +1275,7 @@ export async function executeReview(
     throw err
   }
 
-  if (req.dryRun) {
-    return redactDryRunPreview(
-      {
-        ok: true,
-        dryRun: true,
-        operation: 'review',
-        cwd,
-        argv,
-        prompt: stdinText,
-        route: makeRouteView(route),
-        sandbox: wantStructured ? 'read-only' : sandbox,
-        isolated: isolationMode,
-        ephemeral: true,
-        structuredOutput: wantStructured,
-      },
-      config,
-    )
-  }
-
-  const handle = runCodexSubprocess({
+  return {
     operation: 'review',
     argv,
     cwd,
@@ -1348,8 +1293,23 @@ export async function executeReview(
     firstEventTimeoutSec,
     maxTotalTimeoutSec,
     signal: req.signal,
-  })
-  return handle.result
+    onProgress: req.onProgress,
+  }
+}
+
+export function startReviewExecution(
+  req: ReviewRequest,
+  config: ResolvedPluginConfig,
+): RunningExecutionHandle {
+  return runCodexSubprocess(prepareReviewPlan({ ...req, dryRun: false }, config))
+}
+
+export async function executeReview(
+  req: ReviewRequest,
+  config: ResolvedPluginConfig,
+): Promise<CodexRunResponse> {
+  if (req.dryRun) return previewExecution(prepareReviewPlan(req, config))
+  return startReviewExecution(req, config).result
 }
 
 export function checkCodexHealth(

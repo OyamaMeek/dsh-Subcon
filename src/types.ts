@@ -178,6 +178,28 @@ export interface ResolvedRoute {
   readonly requestedEffort?: EffortLevel
 }
 
+export type RunProgressStage = 'starting' | 'thinking' | 'running_command' | 'editing' | 'responding' | 'tool_call' | 'finishing'
+export type RunActivityKind = 'lifecycle' | 'command' | 'file' | 'message' | 'tool' | 'error'
+
+export interface RunActivityEntry {
+  readonly at: string
+  readonly stage: RunProgressStage
+  readonly kind: RunActivityKind
+  readonly summary: string
+}
+
+export interface RunProgressUpdate {
+  stage: RunProgressStage
+  phaseText: string
+  eventCount: number
+  commandsTotal: number
+  activeCommand?: string | null
+  latestMessage?: string | null
+  sessionId?: string | null
+  usage?: UsageSummary | null
+  activity?: RunActivityEntry
+}
+
 export interface SubcontractRequest {
   readonly task: string
   readonly cwd: string
@@ -204,6 +226,7 @@ export interface SubcontractRequest {
   readonly maxTotalTimeoutSec?: number
   readonly dryRun?: boolean
   readonly signal?: AbortSignal
+  readonly onProgress?: (update: RunProgressUpdate) => void
 }
 
 export interface ResumeRequest {
@@ -228,6 +251,7 @@ export interface ResumeRequest {
   readonly maxTotalTimeoutSec?: number
   readonly dryRun?: boolean
   readonly signal?: AbortSignal
+  readonly onProgress?: (update: RunProgressUpdate) => void
 }
 
 export interface ReviewRequest {
@@ -249,6 +273,7 @@ export interface ReviewRequest {
   readonly maxTotalTimeoutSec?: number
   readonly dryRun?: boolean
   readonly signal?: AbortSignal
+  readonly onProgress?: (update: RunProgressUpdate) => void
 }
 
 export interface UsageSummary {

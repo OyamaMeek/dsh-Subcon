@@ -1,5 +1,5 @@
 import { redactRawText, redactValueInspect } from './redaction.ts'
-import type { ErrorType, TimeoutReason, UsageSummary } from './types.ts'
+import type { ErrorType, RunActivityEntry, RunActivityKind, RunProgressStage, RunProgressUpdate, TimeoutReason, UsageSummary } from './types.ts'
 
 const REPORT_FENCE_RE = /```([^\r\n`]*)\r?\n([\s\S]*?)```/g
 const MAX_STORED_ERRORS = 50
@@ -27,6 +27,25 @@ const AUTH_PATTERNS: readonly RegExp[] = [
 ]
 
 const INTERMEDIATE_PHASES = new Set(['commentary', 'progress', 'status', 'analysis'])
+const COMMAND_ITEMS = new Set(['command_execution', 'local_shell_call', 'shell_command'])
+const FILE_ITEMS = new Set(['file_change', 'patch_apply', 'apply_patch'])
+const TOOL_ITEMS = new Set(['mcp_tool_call', 'web_search', 'tool_call'])
+const PROGRESS_USAGE_KEYS = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens'] as const
+
+export function boundedProgressUsage(usage: UsageSummary | null): UsageSummary | null {
+  if (!usage) return null
+  const tokens: Partial<Record<typeof PROGRESS_USAGE_KEYS[number], number>> = {}
+  for (const key of PROGRESS_USAGE_KEYS) {
+    const value = usage[key]
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) tokens[key] = value
+  }
+  return tokens
+}
+
+function joinText(value: unknown): string {
+  if (typeof value === 'string') return value
+  return Array.isArray(value) ? value.filter((part) => typeof part === 'string').join(' ') : ''
+}
 
 export interface DecodedAgentText {
   readonly text: string
@@ -171,8 +190,22 @@ export class JsonlStreamAggregator {
   private lastAgentText: string | null = null
   private lastAgentStructured: Record<string, unknown> | null = null
   private secretKeyBlocked = false
+  private stage: RunProgressStage = 'thinking'
+  private phaseText = '正在推理分析…'
+  private activeCommand: string | null = null
+  private latestMessage: string | null = null
+  private readonly progressSecrets: readonly string[]
 
-  ingest(event: Record<string, unknown>, decodedAgent?: DecodedAgentText): void {
+  constructor(progressSecrets: readonly string[] = []) {
+    this.progressSecrets = progressSecrets
+  }
+
+  private preview(text: string, limit = 160): string {
+    const safe = redactRawText(text, this.progressSecrets).replace(/\s+/g, ' ').trim()
+    return redactRawText(safe, this.progressSecrets).slice(0, limit)
+  }
+
+  ingest(event: Record<string, unknown>, decodedAgent?: DecodedAgentText): RunProgressUpdate {
     this.eventCount += 1
 
     if (!this.sessionId) {
@@ -196,6 +229,29 @@ export class JsonlStreamAggregator {
     }
 
     const evtType = String(event.type ?? '').toLowerCase()
+    let activity: RunActivityEntry | undefined
+    const setActivity = (kind: RunActivityKind, summary: string) => {
+      activity = { at: new Date().toISOString(), stage: this.stage, kind, summary: this.preview(summary) }
+    }
+
+    switch (evtType) {
+      case 'thread.started':
+        this.stage = 'thinking'
+        this.phaseText = 'Codex 会话已建立，开始分析任务…'
+        setActivity('lifecycle', this.phaseText)
+        break
+      case 'turn.started':
+        this.stage = 'thinking'
+        this.phaseText = '正在规划与推理…'
+        break
+      case 'turn.completed':
+        this.stage = 'finishing'
+        this.activeCommand = null
+        this.phaseText = '本轮执行完成，正在整理结果…'
+        setActivity('lifecycle', this.phaseText)
+        break
+    }
+
     if (evtType.includes('error') || evtType === 'turn.failed') {
       const msg = event.message ?? event.error
       let text = ''
@@ -208,6 +264,8 @@ export class JsonlStreamAggregator {
       if (text && this.errors.length < MAX_STORED_ERRORS) {
         this.errors.push(text.slice(0, MAX_ERROR_LEN))
       }
+      this.phaseText = this.preview(text) || 'Codex 执行遇到错误'
+      setActivity('error', this.phaseText)
     }
 
     if (isPlainObject(event.item)) {
@@ -225,10 +283,75 @@ export class JsonlStreamAggregator {
         }
       } else if (
         evtType.endsWith('.completed')
-        && (itemType === 'command_execution' || itemType === 'local_shell_call' || itemType === 'shell_command')
+        && COMMAND_ITEMS.has(itemType)
       ) {
         this.commandsTotal += 1
       }
+
+      if (evtType === 'item.started' || evtType === 'item.updated' || evtType === 'item.completed') {
+        if (COMMAND_ITEMS.has(itemType)) {
+          const command = joinText(item.command) || joinText(item.cmd) || joinText(item.args)
+          const cmd = this.preview(command) || this.activeCommand || '命令'
+          if (evtType === 'item.completed') {
+            this.stage = 'thinking'
+            this.activeCommand = null
+            this.phaseText = `命令完成（累计 ${this.commandsTotal} 条）`
+            const exit = typeof item.exit_code === 'number' && Number.isFinite(item.exit_code) && item.exit_code !== 0
+              ? `（退出码 ${item.exit_code}）`
+              : ''
+            setActivity('command', `${cmd.slice(0, 160 - exit.length)}${exit}`)
+          } else {
+            this.stage = 'running_command'
+            this.activeCommand = cmd
+            this.phaseText = `执行命令：${cmd}`
+            setActivity('command', cmd)
+          }
+        } else if (FILE_ITEMS.has(itemType)) {
+          let files = ''
+          if (Array.isArray(item.changes)) {
+            for (const change of item.changes) {
+              if (!isPlainObject(change) || typeof change.path !== 'string') continue
+              const name = this.preview(change.path)
+              if (!name) continue
+              files = `${files}${files ? '、' : ''}${name}`.slice(0, 160)
+              if (files.length === 160) break
+            }
+          }
+          files ||= this.preview(joinText(item.path)) || '文件变更'
+          this.stage = 'editing'
+          this.phaseText = `修改文件：${files}`
+          setActivity('file', files)
+        } else if (itemType === 'agent_message') {
+          const preview = this.preview(decodedAgent?.text ?? joinText(item.text), 300)
+          const phase = String(item.phase ?? item.channel ?? '').trim().toLowerCase()
+          this.stage = 'responding'
+          this.latestMessage = preview || this.latestMessage
+          this.phaseText = INTERMEDIATE_PHASES.has(phase)
+            ? (preview.slice(0, 160) || '正在汇报进展…')
+            : '正在输出最终结果…'
+          if (preview) setActivity('message', preview)
+        } else if (itemType === 'reasoning') {
+          this.stage = 'thinking'
+          this.phaseText = this.preview(joinText(item.text) || joinText(item.summary)) || '正在推理分析…'
+        } else if (TOOL_ITEMS.has(itemType)) {
+          const tool = this.preview(joinText(item.tool) || joinText(item.name) || joinText(item.query) || itemType)
+          this.stage = 'tool_call'
+          this.phaseText = `调用工具：${tool}`
+          setActivity('tool', tool)
+        }
+      }
+    }
+
+    return {
+      stage: this.stage,
+      phaseText: this.preview(this.phaseText, 200),
+      eventCount: this.eventCount,
+      commandsTotal: this.commandsTotal,
+      activeCommand: this.activeCommand,
+      latestMessage: this.latestMessage,
+      sessionId: this.sessionId === null ? null : this.preview(this.sessionId),
+      usage: boundedProgressUsage(this.usage),
+      activity,
     }
   }
 

@@ -34,7 +34,7 @@ function lookupEnvValue(
 }
 
 /**
- * 从当前进程环境和插件配置 env 中收集实际存在的敏感值，按长度降序去重，避免短串误伤。
+ * 从当前进程环境和插件配置 env 中收集实际存在的敏感值，按长度降序去重。
  */
 export function collectSecrets(
   config: ResolvedPluginConfig,
@@ -47,14 +47,18 @@ export function collectSecrets(
   for (const key of keys) {
     const fromConfig = lookupEnvValue(config.env, key, caseInsensitive)
     const fromEnv = lookupEnvValue(env, key, caseInsensitive)
-    if (fromConfig && fromConfig.length >= 4) {
+    if (fromConfig) {
       values.add(fromConfig)
     }
-    if (fromEnv && fromEnv.length >= 4) {
+    if (fromEnv) {
       values.add(fromEnv)
     }
   }
   return [...values].sort((a, b) => b.length - a.length)
+}
+
+export function collectProgressSecrets(config: ResolvedPluginConfig, values = collectSecrets(config)): string[] {
+  return [...new Set([...values, ...getExcludedEnvKeys(config)])].sort((a, b) => b.length - a.length)
 }
 
 export function redactText(text: string, secrets: readonly string[]): string {

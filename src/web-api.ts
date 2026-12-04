@@ -1,11 +1,14 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { checkCodexHealth, executeSubcontract } from './runner.ts'
-import type { SubconRuntimeState } from './runtime-state.ts'
+import type { SubconRuntimeState, TrackedRunRecord } from './runtime-state.ts'
 import { disposeCordisHandle } from './subagent-provider.ts'
 import type { ActiveChannelsState } from './system-prompt.ts'
 import type { CordisCleanup, DshContext } from './types.ts'
 
 export const WEB_ROUTE_PREFIX = '/dsh-subcon'
 const MAX_BODY_BYTES = 64 * 1024
+const MAX_SSE_CLIENTS = 20
+const SSE_HEARTBEAT_MS = 25_000
 
 function sendJson(res: any, status: number, payload: unknown): void {
   const body = JSON.stringify(payload)
@@ -32,20 +35,21 @@ export function guardLocalRequest(req: any, res: any): boolean {
   const headers = (req?.headers ?? {}) as Record<string, string | string[] | undefined>
   const rawHost = headers.host
   const host = Array.isArray(rawHost) ? rawHost[0] ?? '' : rawHost ?? ''
-  if (!isLocalHostHeader(host)) {
+  const peer = req?.socket?.remoteAddress
+  const localPeer = peer === undefined || peer === '::1' || /^(::ffff:)?127(?:\.\d{1,3}){3}$/.test(peer)
+  if (!isLocalHostHeader(host) || !localPeer) {
     sendJson(res, 403, { ok: false, code: 'forbidden', error: '仅允许本地回环地址访问 dsh-subcon 接口' })
     return false
   }
   const rawOrigin = headers.origin
   const origin = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin
   if (typeof origin === 'string' && origin.length > 0) {
-    let originHost: string | null = null
+    let sameOrigin = false
     try {
-      originHost = new URL(origin).host.toLowerCase()
-    } catch {
-      originHost = null
-    }
-    if (originHost !== host.toLowerCase()) {
+      const protocol = req?.socket?.encrypted ? 'https' : 'http'
+      sameOrigin = new URL(origin).origin === new URL(`${protocol}://${host}`).origin
+    } catch {}
+    if (!sameOrigin) {
       sendJson(res, 403, { ok: false, code: 'forbidden', error: '拒绝跨站 Origin 请求' })
       return false
     }
@@ -93,6 +97,96 @@ function readJsonBody(req: any): Promise<Record<string, unknown>> {
   })
 }
 
+function openRunEvents(
+  req: IncomingMessage,
+  res: ServerResponse,
+  state: SubconRuntimeState,
+  clients: Set<() => void>,
+): void {
+  let heartbeat: ReturnType<typeof setInterval> | undefined
+  let unsubscribe: (() => void) | undefined
+  let closed = false
+  let blocked = false
+  let pending = false
+
+  const cleanup = () => {
+    if (closed) return
+    closed = true
+    clients.delete(close)
+    clearInterval(heartbeat)
+    unsubscribe?.()
+    req.off('close', close)
+    req.off('error', abort)
+    res.off('close', cleanup)
+    res.off('error', abort)
+    res.off('drain', drain)
+  }
+  const abort = () => {
+    cleanup()
+    res.destroy()
+  }
+  const close = () => {
+    if (closed) return
+    cleanup()
+    if (res.destroyed || res.writableEnded) return
+    try { res.end() } catch { res.destroy() }
+  }
+  const write = (frame: string) => {
+    if (closed || blocked) return
+    if (res.destroyed || res.writableEnded) {
+      cleanup()
+      return
+    }
+    try {
+      blocked = res.write(frame) === false
+    } catch {
+      abort()
+    }
+  }
+  const pushRuns = (runs: readonly TrackedRunRecord[]) => {
+    if (closed) return
+    if (blocked) {
+      pending = true
+      return
+    }
+    try {
+      write(`event: runs\ndata: ${JSON.stringify({ runs, serverTime: new Date().toISOString() })}\n\n`)
+    } catch {
+      abort()
+    }
+  }
+  const drain = () => {
+    blocked = false
+    if (!pending || closed) return
+    pending = false
+    pushRuns(state.listRuns())
+  }
+
+  clients.add(close)
+  req.once('close', close)
+  req.once('error', abort)
+  res.once('close', cleanup)
+  res.once('error', abort)
+  res.on('drain', drain)
+
+  try {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      'connection': 'keep-alive',
+      'x-accel-buffering': 'no',
+    })
+    if (typeof res.flushHeaders === 'function') res.flushHeaders()
+    pushRuns(state.listRuns())
+    if (closed) return
+    unsubscribe = state.subscribeRuns(pushRuns)
+    heartbeat = setInterval(() => write(': ping\n\n'), SSE_HEARTBEAT_MS)
+    heartbeat.unref?.()
+  } catch {
+    abort()
+  }
+}
+
 export interface RegisterWebApiOptions {
   readonly state: SubconRuntimeState
   readonly getActiveChannels: () => ActiveChannelsState
@@ -111,6 +205,31 @@ export function registerSubconWebApi(
 
   const attach = (): CordisCleanup => {
     const handles: CordisCleanup[] = []
+    const clients = new Set<() => void>()
+    let disposed = false
+
+    handles.push(
+      webServer.register({
+        kind: 'exact',
+        path: `${WEB_ROUTE_PREFIX}/events`,
+        handler: (req, res) => {
+          if (!guardLocalRequest(req, res)) return
+          if (req.method !== 'GET') {
+            sendJson(res, 405, { ok: false, error: 'GET only' })
+            return
+          }
+          if (disposed) {
+            sendJson(res, 503, { ok: false, error: '进度推送已关闭' })
+            return
+          }
+          if (clients.size >= MAX_SSE_CLIENTS) {
+            sendJson(res, 429, { ok: false, error: '进度推送连接数已达上限' })
+            return
+          }
+          openRunEvents(req, res, state, clients)
+        },
+      }),
+    )
 
     handles.push(
       webServer.register({
@@ -294,6 +413,9 @@ export function registerSubconWebApi(
     )
 
     return async () => {
+      if (disposed) return
+      disposed = true
+      for (const close of clients) close()
       for (const h of handles.reverse()) {
         await disposeCordisHandle(h)
       }

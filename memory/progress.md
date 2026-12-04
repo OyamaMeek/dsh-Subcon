@@ -10,3 +10,10 @@
 - [x] 派单措辞中立化：`src/neutralize.ts` 规则表 + `packager` 接入 + `neutralizeFraming` 配置贯通（types/config/runtime-state/runner/system-prompt/client）+ 面板开关，37/37 测试通过
 - [x] 提交并推送：`6b31c9e` → `origin/main`（37 文件，references/ 已忽略）
 - [ ] 待验收：重启 dsh 后在「插件管理」确认「派单措辞中立化」复选框与 Dry-Run 预览的中立化效果
+
+## 实时外包进度与中止
+
+- [x] JSONL 进度解析、脱敏和三种可取消执行入口。
+- [x] 运行记录、实时订阅及工具和子代理接入。并行运行数超过历史上限时仍保留活动记录和取消钩子。
+- [x] 本地 SSE、连接清理及全量测试。真实 HTTP 验证收到 25 秒心跳，`npm test` 43 项通过。
+- [ ] 范围外类型问题：`src/neutralize.ts:156` 在当前分支和改动前基线均报 TS4104。

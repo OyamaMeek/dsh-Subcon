@@ -172,18 +172,22 @@ export function apply(
       registerSubconWebApi(webCtx, {
         state: runtimeState,
         getActiveChannels: () => ({ hasTools, hasSubagentProvider }),
-      }),
+      }) ?? undefined,
     ),
   )
 
   return async () => {
-    for (const handle of handles.reverse()) {
-      await disposeCordisHandle(handle)
-    }
-    if (currentPromptCleanup) {
-      const prev = currentPromptCleanup
-      currentPromptCleanup = null
-      await prev()
+    try {
+      for (const handle of handles.reverse()) {
+        await disposeCordisHandle(handle)
+      }
+      if (currentPromptCleanup) {
+        const prev = currentPromptCleanup
+        currentPromptCleanup = null
+        await prev()
+      }
+    } finally {
+      runtimeState.dispose()
     }
   }
 }
@@ -242,7 +246,10 @@ export {
   executeReview,
   executeSubcontract,
   killProcessTree,
+  startResumeExecution,
+  startReviewExecution,
   startSubcontractExecution,
+  type RunningExecutionHandle,
 } from './runner.ts'
 export { validateAgainstJsonSchema } from './schema-validator.ts'
 export {
@@ -264,6 +271,6 @@ export {
   renderCodexRunResponse,
   renderHealthResponse,
 } from './tools.ts'
-export { defaultSettingsFilePath, SubconRuntimeState } from './runtime-state.ts'
+export { defaultSettingsFilePath, SubconRuntimeState, type TrackedRunRecord } from './runtime-state.ts'
 export { guardLocalRequest, registerSubconWebApi, WEB_ROUTE_PREFIX } from './web-api.ts'
 export type * from './types.ts'
