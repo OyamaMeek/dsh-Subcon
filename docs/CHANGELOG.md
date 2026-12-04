@@ -66,4 +66,4 @@
   - `npm test`：47/47 通过（含真实本地 HTTP SSE 测试）。
   - `node --check src/client.js` 与 `git diff --check`：通过。
 - **涉及文件**：`src/types.ts`、`src/jsonl.ts`、`src/runtime-state.ts`、`src/client.js`、`test/runner.test.ts`、`test/web-ui.test.ts`、`memory/progress.md`、`docs/CHANGELOG.md`
-- **提交信息**：待提交
+- **提交信息**：`5205fa1` feat(ui): render checklist steps and 4-dot live progress status
