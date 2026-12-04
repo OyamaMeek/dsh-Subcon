@@ -16,7 +16,7 @@
   - 在本机 `/Applications/DeepSeek Harness.app`（Node `24.21.0` / Cordis 4.x / `@deepseek-ai/dsh-tools` / `@deepseek-ai/dsh-subagent` / `@deepseek-ai/dsh-tool-subagent`）真实运行时中完成加载与工具 Schema 验证，并将 `src/tools.ts` 离线回退输出对齐到 `defineTool` 的根 `parameters` JSON Schema，同时将 `cordis.patch.yml` 精简为与本机 `dsh-tool-subagent` 匹配的 `maxDepth: provider-managed`。
   - 通过官方 CLI `dsh plugin --profile desktop add link:/Volumes/SamsungSSD990PRO/GitHub/dsh-Subcon` 完成本机 `desktop` profile 安装与 `dsh.profile.bundles` 自动注册。
 - **涉及文件**：`.gitignore`、`package.json`、`tsconfig.json`、`cordis.patch.yml`、`README.md`、`schemas/*.schema.json`、`src/*.ts`、`test/*.test.ts`、`memory/*.md`、`docs/CHANGELOG.md`
-- **提交信息**：待提交（未请求自动 commit/push）
+- **提交信息**：`6b31c9e` feat(subcon): outsource DSH subtasks to local Codex with neutralized framing（与下一条记录合并提交并推送 `origin/main`）
 
 ## 2026-12-04 19:20 (+08:00)
 
@@ -30,4 +30,4 @@
   - `node --test test/*.test.ts`：37/37 通过（新增 `test/neutralize.test.ts` 7 项 + `test/packager.test.ts` 2 项，覆盖不误伤「数据透视表/辅助函数/渗透率报表/React hook」、反引号片段保护、幂等去重、关闭开关回退原文、真实路径与命令保留）。
   - `npx --no-install tsc --noEmit` 在本机不可用（仓库无 `node_modules`，npx 拒绝临时安装 `tsc`），以 Node 26 原生类型剥离的 `node --test` 作为等价类型/行为验证路径。
 - **涉及文件**：`src/neutralize.ts`、`src/packager.ts`、`src/types.ts`、`src/config.ts`、`src/runtime-state.ts`、`src/runner.ts`、`src/index.ts`、`src/system-prompt.ts`、`src/client.js`、`test/neutralize.test.ts`、`test/packager.test.ts`、`README.md`、`docs/CHANGELOG.md`、`memory/progress.md`
-- **提交信息**：待提交（未请求自动 commit/push）
+- **提交信息**：`6b31c9e` feat(subcon): outsource DSH subtasks to local Codex with neutralized framing（已推送 `origin/main`）

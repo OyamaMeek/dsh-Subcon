@@ -8,4 +8,5 @@
 - [x] Phase 4: 自动化单测与集成测试
 - [x] Phase 5: 独立 `codex_review` 终审、修复全部 P1/P2/P3 问题（25/25 回归测试通过）、文档与变更记录收口
 - [x] 派单措辞中立化：`src/neutralize.ts` 规则表 + `packager` 接入 + `neutralizeFraming` 配置贯通（types/config/runtime-state/runner/system-prompt/client）+ 面板开关，37/37 测试通过
+- [x] 提交并推送：`6b31c9e` → `origin/main`（37 文件，references/ 已忽略）
 - [ ] 待验收：重启 dsh 后在「插件管理」确认「派单措辞中立化」复选框与 Dry-Run 预览的中立化效果
