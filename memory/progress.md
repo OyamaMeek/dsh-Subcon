@@ -22,4 +22,4 @@
 - [x] 客户端 SSE/轮询竞态收口（2026-12-04 20:43）：`createRunsStore` 引入连接代次 epoch 与 `AbortController`，重连快照到达后旧 `/status` 响应被丢弃且请求被取消；`test/web-ui.test.ts` 注入 `AbortController` 并用可观测假定时器断言清理，`npm test` 50/50 通过。
 - [x] README 同步实时进度界面、typecheck 命令与完整目录结构。
 - [x] 对话内实时进度显示（2026-12-04 21:30）：`src/tools.ts` / `src/subagent-provider.ts` / `src/runtime-state.ts` 贯通 `callId` 与 `dshSessionId`；`package.json` 增加 `@deepseek-ai/dsh-client-ui-conversation` 与 `@deepseek-ai/dsh-client-ui-tool` 注入；`src/client.js` 注册 `tool.call.toolview`（4 个工具名内联渲染步骤清单卡片与 4 点实时状态栏）及 `conversation.input.dock`（自动按会话隔离并在内联卡片被折叠/隐藏时保底展示，通过 `inlineVisibilityStore` + `ResizeObserver` 避免重复），`npm run typecheck` 通过、`npm test` 51/51 通过。
-- [ ] 待提交：当前工作区改动尚未 commit（含此前 20:43 未提交改动）。
+- [x] 已本地提交：`a7bf11c`（含 20:43 类型与 SSE 竞态收口 + 21:30 对话内实时进度显示），尚未推送远端。

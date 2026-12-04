@@ -84,7 +84,7 @@
   - 反证：移除 `clearInterval(pollTimer)` 或 `controller?.abort()` 时新增用例失败，确认覆盖真实回归。
   - 两轮独立只读 `codex_subcontract_review`（`01a24107-8f70-79b0-9865-11e678ad6d3e`、`01a2410e-3fbf-7873-ac2c-cf9bc18d1585`）提出的 5 项 P2/P3 已全部修复。
 - **涉及文件**：`src/neutralize.ts`、`src/client.js`、`test/neutralize.test.ts`、`test/web-ui.test.ts`、`package.json`、`package-lock.json`、`tsconfig.json`、`README.md`、`memory/progress.md`、`memory/verify.md`、`memory/gotchas.md`、`docs/CHANGELOG.md`
-- **提交信息**：待提交（用户未要求提交）。
+- **提交信息**：`a7bf11c` feat(ui): render live Codex progress inline in conversations（与下方对话内进度改动合并提交）
 
 ## 2026-12-04 21:30 (+08:00)
 
@@ -99,4 +99,4 @@
   - `node --check src/client.js` 与 `git diff --check`：通过。
   - 已通过 `dsh plugin --profile desktop add link:/Volumes/SamsungSSD990PRO/GitHub/dsh-Subcon` 刷新本机 DeepSeek Harness 插件挂载。
 - **涉及文件**：`package.json`、`src/types.ts`、`src/runtime-state.ts`、`src/tools.ts`、`src/subagent-provider.ts`、`src/client.js`、`test/web-ui.test.ts`、`memory/progress.md`、`docs/CHANGELOG.md`
-- **提交信息**：待提交
+- **提交信息**：`a7bf11c` feat(ui): render live Codex progress inline in conversations
