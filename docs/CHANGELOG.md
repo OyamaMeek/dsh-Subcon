@@ -38,6 +38,6 @@
 - **实际实现的功能与改动**：解析 Codex JSONL 并上报有界脱敏进度。运行记录保留最近 12 条活动和活跃任务的中止钩子，合并 200 ms 内同阶段的计数更新。本地 SSE 校验回环连接与同源请求，支持 20 个连接，发送初始快照和 25 秒心跳。设置沿用既有磁盘存储，运行记录保存在进程内。
 - **测试/验证**：`npm test` 43 项通过。独立 HTTP 检查验证 25 秒心跳及插件卸载关闭流。`git diff --check` 通过。全仓 `tsc --noEmit` 仅报告改动前基线可复现的 `src/neutralize.ts:156` TS4104。
 - **涉及文件**：`src/types.ts`、`src/jsonl.ts`、`src/redaction.ts`、`src/runner.ts`、`src/runtime-state.ts`、`src/tools.ts`、`src/subagent-provider.ts`、`src/web-api.ts`、`src/index.ts`、`test/runner.test.ts`、`test/web-ui.test.ts`、`memory/`、`docs/CHANGELOG.md`。
-- **Git 提交**：待提交。
+- **Git 提交**：`1f8f9b7 feat(subcon): stream progress and cancel all execution channels`。
 
 ---
