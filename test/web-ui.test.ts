@@ -528,11 +528,19 @@ describe('runtime state persistence & web API security/lifecycle', () => {
 })
 
 describe('browser client bundle (src/client.js)', () => {
-  it('loads through window.__ModuleLoader__ and registers all 3 DSH plugin manager slots cleanly', () => {
+  function loadClientBundle(extraGlobals: Record<string, unknown> = {}) {
     const clientSource = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
     const registration: { bundle?: { id: string; factory: (req: (id: string) => any) => any } } = {}
 
     const sandbox = {
+      Date,
+      Math,
+      JSON,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      ...extraGlobals,
       window: {
         __ModuleLoader__: {
           load(entry: { id: string; factory: (req: (id: string) => any) => any }) {
@@ -553,12 +561,41 @@ describe('browser client bundle (src/client.js)', () => {
       useEffect: () => {},
       useMemo: (fn: () => unknown) => fn(),
       useRef: (v: unknown) => ({ current: v }),
-      useState: (v: unknown) => [v, () => {}],
+      useState: (v: unknown) => [typeof v === 'function' ? (v as () => unknown)() : v, () => {}],
     }
-    const exported = registeredBundle.factory((id: string) => {
+    return registeredBundle.factory((id: string) => {
       if (id === 'react') return mockReact
       throw new Error(`unexpected require: ${id}`)
     })
+  }
+
+  function findNodes(node: any, predicate: (n: any) => boolean, out: any[] = []): any[] {
+    if (!node || typeof node !== 'object') return out
+    if (predicate(node)) out.push(node)
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        if (Array.isArray(child)) {
+          for (const nested of child) findNodes(nested, predicate, out)
+        } else {
+          findNodes(child, predicate, out)
+        }
+      }
+    }
+    return out
+  }
+
+  function collectText(node: any): string {
+    if (node === null || node === undefined || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(collectText).join('')
+    if (typeof node === 'object' && Array.isArray(node.children)) {
+      return node.children.map(collectText).join('')
+    }
+    return ''
+  }
+
+  it('loads through window.__ModuleLoader__ and registers all DSH slots cleanly', () => {
+    const exported = loadClientBundle()
 
     assert.equal(exported.name, 'dsh-subcon')
     assert.deepEqual([...exported.inject], ['slots'])
@@ -593,5 +630,175 @@ describe('browser client bundle (src/client.js)', () => {
 
     for (const fn of cleanups) fn()
     assert.equal(mountedSlots.size, 0)
+  })
+
+  it('shares one EventSource connection, falls back to polling on error, and cleans up on last unsubscribe', async () => {
+    const createdSources: Array<{
+      url: string
+      closed: boolean
+      listeners: Map<string, Array<(evt: any) => void>>
+      emit(type: string, evt?: any): void
+      close(): void
+    }> = []
+
+    class FakeEventSource {
+      readonly url: string
+      closed = false
+      readonly listeners = new Map<string, Array<(evt: any) => void>>()
+      constructor(url: string) {
+        this.url = url
+        createdSources.push(this)
+      }
+      addEventListener(type: string, fn: (evt: any) => void) {
+        const list = this.listeners.get(type) ?? []
+        list.push(fn)
+        this.listeners.set(type, list)
+      }
+      emit(type: string, evt: any = {}) {
+        for (const fn of this.listeners.get(type) ?? []) fn(evt)
+      }
+      close() {
+        this.closed = true
+      }
+    }
+
+    let fetchCalls = 0
+    const fakeFetch = async (url: string) => {
+      fetchCalls += 1
+      assert.equal(url, '/dsh-subcon/status')
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            runs: [{ runId: 'poll-1', status: 'running', phaseText: '轮询同步中' }],
+          }
+        },
+      }
+    }
+
+    const exported = loadClientBundle({
+      EventSource: FakeEventSource,
+      fetch: fakeFetch,
+    })
+
+    const store = exported.createRunsStore()
+    const snapshotsA: any[] = []
+    const snapshotsB: any[] = []
+
+    const unsubA = store.subscribe((s: any) => snapshotsA.push(s))
+    const unsubB = store.subscribe((s: any) => snapshotsB.push(s))
+
+    // 多个订阅者共享唯一一条 SSE 连接
+    assert.equal(createdSources.length, 1)
+    assert.equal(createdSources[0]!.url, '/dsh-subcon/events')
+
+    createdSources[0]!.emit('runs', {
+      data: JSON.stringify({
+        runs: [{ runId: 'sse-1', status: 'running', stage: 'running_command', phaseText: '执行命令：npm test' }],
+      }),
+    })
+    assert.equal(store.getSnapshot().connection, 'live')
+    assert.equal(store.getSnapshot().runs[0].runId, 'sse-1')
+    assert.equal(snapshotsA.length, 1)
+    assert.equal(snapshotsB.length, 1)
+
+    // SSE 出错时关闭旧连接并立即降级拉取 /status
+    createdSources[0]!.emit('error')
+    assert.equal(createdSources[0]!.closed, true)
+    assert.equal(store.getSnapshot().connection, 'polling')
+    await delay(10)
+    assert.equal(fetchCalls, 1)
+    assert.equal(store.getSnapshot().runs[0].runId, 'poll-1')
+
+    // 退订全部订阅者后释放资源
+    unsubA()
+    unsubB()
+    assert.equal(store.getSnapshot().connection, 'idle')
+    store.reset()
+  })
+
+  it('renders sidebar running badge and live progress timeline in SubconPanel', () => {
+    const exported = loadClientBundle()
+    const store = exported.__runsStore
+
+    // 1) 无运行任务时不显示角标
+    store.setRuns([])
+    const idleIcon = exported.SubconSidebarIcon({ size: 16 })
+    assert.equal(
+      findNodes(idleIcon, (n) => n.props && n.props['data-testid'] === 'dsh-subcon-running-badge').length,
+      0,
+    )
+    assert.equal(idleIcon.props.title, 'Codex 外包')
+
+    // 2) 有运行任务时左侧栏显示数量角标与当前阶段悬停摘要
+    const nowIso = new Date().toISOString()
+    store.setRuns([
+      {
+        runId: 'run-live-1',
+        channel: 'tool',
+        operation: 'subcontract',
+        status: 'running',
+        taskPreview: '补齐实时进度监控',
+        cwd: '/repo',
+        startedAt: nowIso,
+        lastEventAt: nowIso,
+        stage: 'running_command',
+        phaseText: '执行命令：npm test',
+        activeCommand: 'npm test',
+        latestMessage: '正在验证 SSE 推送测试',
+        eventCount: 9,
+        commandsTotal: 2,
+        canCancel: true,
+        route: { slot: 'primary', provider: 'openai', tier: 'senior', model: 'gpt-6.2-sol', effort: 'high' },
+        recentActivities: [
+          { at: nowIso, stage: 'starting', kind: 'lifecycle', summary: '已派发给 Codex（subcontract）' },
+          { at: nowIso, stage: 'running_command', kind: 'command', summary: '执行命令：npm test' },
+        ],
+      },
+      {
+        runId: 'run-done-1',
+        channel: 'tool',
+        operation: 'review',
+        status: 'completed',
+        taskPreview: '只读代码审查',
+        cwd: '/repo',
+        startedAt: nowIso,
+        finishedAt: nowIso,
+        elapsedSec: 12.4,
+        eventCount: 15,
+        commandsTotal: 1,
+        canCancel: false,
+        usage: { input_tokens: 2400, output_tokens: 510 },
+        outputPreview: '未发现阻塞问题',
+        recentActivities: [
+          { at: nowIso, stage: 'finishing', kind: 'lifecycle', summary: 'Codex 执行完成' },
+        ],
+      },
+    ])
+
+    const activeIcon = exported.SubconSidebarIcon({ size: 16 })
+    const badges = findNodes(activeIcon, (n) => n.props && n.props['data-testid'] === 'dsh-subcon-running-badge')
+    assert.equal(badges.length, 1)
+    assert.equal(collectText(badges[0]), '1')
+    assert.match(activeIcon.props.title, /Codex 外包执行中 \(1\)：执行命令：npm test/)
+
+    // 3) SubconPanel 渲染实时进度条、当前命令、活动时间线、中止按钮与已完成任务的折叠时间线/Token
+    const panelTree = exported.SubconPanel({ view: 'page' })
+    const panelText = collectText(panelTree)
+    assert.match(panelText, /执行中 1/)
+    assert.match(panelText, /执行命令：npm test/)
+    assert.match(panelText, /\$ npm test/)
+    assert.match(panelText, /正在验证 SSE 推送测试/)
+    assert.match(panelText, /事件: 9/)
+    assert.match(panelText, /命令: 2/)
+    assert.match(panelText, /中止任务/)
+    assert.match(panelText, /查看执行时间线（1 步）/)
+    assert.match(panelText, /Tokens: 入 2\.4k \/ 出 510/)
+    assert.ok(findNodes(panelTree, (n) => n.props && n.props.className === 'dsub-progress-bar').length >= 1)
+    assert.ok(findNodes(panelTree, (n) => n.type === 'details').length >= 1)
+
+    store.reset()
   })
 })

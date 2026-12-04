@@ -41,3 +41,16 @@
 - **Git 提交**：`1f8f9b7 feat(subcon): stream progress and cancel all execution channels`。
 
 ---
+
+## 2026-12-04 19:50 (+08:00)
+
+- **用户需求**：补齐前端实时外包感知与进度可视化，解决运行中看不到进展、空列表无法自动发现新外包、对话页无侧边栏运行提示的问题。
+- **实际改动**：
+  - `src/client.js` 新增模块级单例 `createRunsStore` / `__runsStore`，跨侧边栏图标与监控面板复用唯一一条 `GET /dsh-subcon/events` SSE 连接；支持自动发现新外包、断线降级每 3 秒轮询 `/dsh-subcon/status` 并指数退避重连 SSE，避免过时 `/status` 覆盖实时 SSE 快照，最后订阅者退订与插件卸载时彻底释放连接与定时器。
+  - 左侧栏图标 `SubconSidebarIcon` 增加运行中数量脉冲角标（`dsh-subcon-running-badge`）与当前阶段悬停摘要；插件行摘要同步展示运行中任务数与阶段。
+  - 「近期外包任务监控」卡片升级为实时进度视图：展示实时连接状态、每秒本地计时、indeterminate 流动进度条、阶段徽标、当前执行命令（`$ ...`）、最新阶段消息、最近活动心跳、实时事件/命令计数、Token 用量、运行中自动展开与已完成默认折叠的活动时间线，以及全通道防连点「中止任务」按钮。
+  - `test/web-ui.test.ts` 新增 2 项客户端单测，覆盖单例 EventSource 复用/错误降级轮询/清理，以及侧边栏运行角标与监控面板实时进度渲染；同步更新 `README.md` 与 `memory/progress.md`。
+- **验证**：
+  - `npm test`：45/45 通过（含全部后端实时进度、全通道取消、本地 SSE 鉴权与前端组件/Store 单测）。
+- **涉及文件**：`src/client.js`、`test/web-ui.test.ts`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
+- **提交信息**：待提交

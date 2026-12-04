@@ -50,12 +50,35 @@ window.__ModuleLoader__.load({
 .dsub-notice-err{border-color:rgba(239,68,68,.35);color:#b91c1c;background:rgba(239,68,68,.1)}
 .dsub-pre{margin:0;padding:10px 12px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.2));background:var(--dsw-alias-surface-secondary,rgba(128,128,128,.08));font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto}
 .dsub-run-list{display:flex;flex-direction:column;gap:8px}
-.dsub-run-item{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.2));border-radius:9px;padding:10px 12px;display:flex;flex-direction:column;gap:6px}
+.dsub-run-item{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.2));border-radius:9px;padding:10px 12px;display:flex;flex-direction:column;gap:7px}
+.dsub-run-item-active{border-color:rgba(59,130,246,.42);background:rgba(59,130,246,.04)}
 .dsub-run-top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .dsub-run-task{font-weight:500;word-break:break-word}
-.dsub-run-meta{font-size:11.5px;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.85));display:flex;flex-wrap:wrap;gap:8px}
+.dsub-run-meta{font-size:11.5px;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.85));display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .dsub-summary{font-size:12px;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.9))}
 .dsub-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px}
+.dsub-progress-box{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-surface-secondary,rgba(59,130,246,.06));border:1px solid rgba(59,130,246,.22)}
+.dsub-progress-bar{position:relative;height:3px;width:100%;border-radius:999px;background:rgba(59,130,246,.18);overflow:hidden}
+.dsub-progress-bar-fill{position:absolute;top:0;left:0;height:100%;width:38%;border-radius:999px;background:var(--dsw-alias-accent-primary,#3b82f6);animation:dsub-indeterminate 1.4s ease-in-out infinite}
+.dsub-phase-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px}
+.dsub-phase-text{font-weight:500;color:var(--dsw-alias-label-primary,inherit);word-break:break-word}
+.dsub-cmd-line{padding:5px 8px;border-radius:6px;background:var(--dsw-alias-surface-base,rgba(0,0,0,.06));border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.18));font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;word-break:break-all;color:var(--dsw-alias-label-primary,inherit)}
+.dsub-latest-msg{font-size:12px;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.92));word-break:break-word;white-space:pre-wrap}
+.dsub-timeline{display:flex;flex-direction:column;gap:4px;margin:0;padding:6px 8px;list-style:none;border-radius:7px;background:var(--dsw-alias-surface-secondary,rgba(128,128,128,.05));border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.16))}
+.dsub-timeline-item{display:flex;align-items:baseline;gap:6px;font-size:11.5px;line-height:1.45;word-break:break-word}
+.dsub-timeline-time{flex:0 0 auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.8))}
+.dsub-timeline-kind{flex:0 0 auto;padding:0 5px;border-radius:4px;font-size:10.5px;background:rgba(128,128,128,.14);color:var(--dsw-alias-label-secondary,inherit)}
+.dsub-timeline-kind-error{background:rgba(239,68,68,.14);color:#b91c1c}
+.dsub-timeline-kind-command{background:rgba(59,130,246,.14);color:#1d4ed8}
+.dsub-timeline-kind-file{background:rgba(16,185,129,.14);color:#0f766e}
+.dsub-timeline-details summary{cursor:pointer;font-size:11.5px;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.9));user-select:none}
+.dsub-timeline-details[open] summary{margin-bottom:5px}
+.dsub-dot-pulse{animation:dsub-pulse 1.5s ease-in-out infinite}
+.dsub-sidebar-icon-wrap{position:relative;display:inline-flex;align-items:center;justify-content:center;line-height:0}
+.dsub-sidebar-badge{position:absolute;top:-5px;right:-6px;min-width:14px;height:14px;padding:0 3px;box-sizing:border-box;border-radius:999px;background:#2563eb;color:#fff;font-size:9.5px;font-weight:700;line-height:14px;text-align:center;box-shadow:0 0 0 1.5px var(--dsw-alias-surface-primary,#fff);animation:dsub-pulse 1.6s ease-in-out infinite}
+@keyframes dsub-indeterminate{0%{left:-38%;width:38%}50%{left:32%;width:44%}100%{left:100%;width:38%}}
+@keyframes dsub-pulse{0%,100%{opacity:1}50%{opacity:.45}}
+@media (prefers-reduced-motion:reduce){.dsub-progress-bar-fill,.dsub-dot-pulse,.dsub-sidebar-badge{animation:none}}
 `
 
     function ensureStyles() {
@@ -86,12 +109,289 @@ window.__ModuleLoader__.load({
       return data
     }
 
+    const STAGE_LABELS = {
+      starting: '等待首响应',
+      thinking: '分析推理',
+      running_command: '执行命令',
+      editing: '修改文件',
+      responding: '输出回复',
+      tool_call: '工具调用',
+      finishing: '整理收尾',
+    }
+
+    const ACTIVITY_KIND_LABELS = {
+      lifecycle: '状态',
+      command: '命令',
+      file: '文件',
+      message: '回复',
+      tool: '工具',
+      error: '异常',
+    }
+
+    function formatClockTime(iso) {
+      if (!iso || typeof iso !== 'string') return ''
+      const d = new Date(iso)
+      if (Number.isNaN(d.getTime())) return ''
+      const hh = String(d.getHours()).padStart(2, '0')
+      const mm = String(d.getMinutes()).padStart(2, '0')
+      const ss = String(d.getSeconds()).padStart(2, '0')
+      return `${hh}:${mm}:${ss}`
+    }
+
+    function formatElapsed(sec, integerOnly) {
+      if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '0s'
+      if (sec < 60) {
+        if (integerOnly) return `${Math.floor(sec)}s`
+        return `${sec < 10 ? sec.toFixed(1) : Math.round(sec)}s`
+      }
+      const mins = Math.floor(sec / 60)
+      const rem = Math.floor(sec % 60)
+      return `${mins}m ${rem}s`
+    }
+
+    function computeLiveElapsedSec(item, nowMs) {
+      if (!item) return 0
+      if (item.status !== 'running') {
+        return typeof item.elapsedSec === 'number' ? item.elapsedSec : 0
+      }
+      const started = Date.parse(item.startedAt || '')
+      if (Number.isFinite(started)) {
+        return Math.max(0, (nowMs - started) / 1000)
+      }
+      return typeof item.elapsedSec === 'number' ? item.elapsedSec : 0
+    }
+
+    function formatRelativeAgo(iso, nowMs) {
+      if (!iso) return ''
+      const ts = Date.parse(iso)
+      if (!Number.isFinite(ts)) return ''
+      const diffSec = Math.max(0, Math.round((nowMs - ts) / 1000))
+      if (diffSec <= 1) return '刚刚'
+      if (diffSec < 60) return `${diffSec}s 前`
+      return `${Math.floor(diffSec / 60)}m 前`
+    }
+
+    function formatCompactCount(n) {
+      if (typeof n !== 'number' || !Number.isFinite(n)) return null
+      if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`
+      if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
+      return String(n)
+    }
+
+    function formatUsageSummary(usage) {
+      if (!usage || typeof usage !== 'object') return null
+      const parts = []
+      const input = formatCompactCount(usage.input_tokens)
+      const output = formatCompactCount(usage.output_tokens)
+      if (input) parts.push(`入 ${input}`)
+      if (output) parts.push(`出 ${output}`)
+      return parts.length > 0 ? `Tokens: ${parts.join(' / ')}` : null
+    }
+
+    function createRunsStore() {
+      let state = {
+        runs: [],
+        connection: 'idle',
+        lastError: null,
+        lastSyncAt: 0,
+      }
+      const listeners = new Set()
+      let eventSource = null
+      let reconnectTimer = null
+      let pollTimer = null
+      let reconnectAttempt = 0
+      let pollingInFlight = false
+      let active = false
+
+      const emit = () => {
+        for (const fn of [...listeners]) {
+          try {
+            fn(state)
+          } catch {
+            // 隔离单个视图订阅者异常
+          }
+        }
+      }
+
+      const updateState = (patch) => {
+        state = { ...state, ...patch }
+        emit()
+      }
+
+      const clearTimers = () => {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer)
+          reconnectTimer = null
+        }
+        if (pollTimer) {
+          clearInterval(pollTimer)
+          pollTimer = null
+        }
+      }
+
+      const closeSse = () => {
+        if (eventSource) {
+          try {
+            eventSource.close()
+          } catch {
+            // 忽略关闭异常
+          }
+          eventSource = null
+        }
+      }
+
+      const pollOnce = async () => {
+        if (!active || pollingInFlight) return
+        pollingInFlight = true
+        try {
+          const data = await apiRequest('/status')
+          if (!active) return
+          updateState({
+            runs: Array.isArray(data.runs) ? data.runs : [],
+            lastError: null,
+            lastSyncAt: Date.now(),
+            connection: state.connection === 'live' ? 'live' : 'polling',
+          })
+        } catch (err) {
+          if (!active) return
+          updateState({
+            lastError: err instanceof Error ? err.message : String(err),
+          })
+        } finally {
+          pollingInFlight = false
+        }
+      }
+
+      const startFallbackPolling = () => {
+        if (!active || pollTimer) return
+        void pollOnce()
+        pollTimer = setInterval(() => {
+          void pollOnce()
+        }, 3000)
+      }
+
+      const stopFallbackPolling = () => {
+        if (pollTimer) {
+          clearInterval(pollTimer)
+          pollTimer = null
+        }
+      }
+
+      const scheduleReconnect = () => {
+        if (!active || reconnectTimer) return
+        const delayMs = Math.min(15000, 2000 * Math.pow(2, reconnectAttempt))
+        reconnectAttempt = Math.min(reconnectAttempt + 1, 4)
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null
+          if (active) connectSse()
+        }, delayMs)
+      }
+
+      const connectSse = () => {
+        if (!active) return
+        if (typeof EventSource !== 'function') {
+          updateState({ connection: 'polling' })
+          startFallbackPolling()
+          return
+        }
+        closeSse()
+        try {
+          const es = new EventSource(`${API_BASE}/events`)
+          eventSource = es
+          es.addEventListener('runs', (evt) => {
+            if (!active || eventSource !== es) return
+            try {
+              const payload = JSON.parse(evt.data || '{}')
+              reconnectAttempt = 0
+              stopFallbackPolling()
+              updateState({
+                runs: Array.isArray(payload.runs) ? payload.runs : [],
+                connection: 'live',
+                lastError: null,
+                lastSyncAt: Date.now(),
+              })
+            } catch {
+              // 忽略畸形帧，保持连接
+            }
+          })
+          es.addEventListener('error', () => {
+            if (!active || eventSource !== es) return
+            closeSse()
+            updateState({ connection: 'polling' })
+            startFallbackPolling()
+            scheduleReconnect()
+          })
+        } catch {
+          updateState({ connection: 'polling' })
+          startFallbackPolling()
+          scheduleReconnect()
+        }
+      }
+
+      const start = () => {
+        if (active) return
+        active = true
+        reconnectAttempt = 0
+        connectSse()
+      }
+
+      const stop = () => {
+        active = false
+        closeSse()
+        clearTimers()
+        if (state.connection !== 'idle') {
+          state = { ...state, connection: 'idle' }
+        }
+      }
+
+      return {
+        getSnapshot: () => state,
+        subscribe(fn) {
+          listeners.add(fn)
+          if (listeners.size === 1) {
+            start()
+          }
+          return () => {
+            listeners.delete(fn)
+            if (listeners.size === 0) {
+              stop()
+            }
+          }
+        },
+        setRuns(runs) {
+          if (!Array.isArray(runs)) return
+          updateState({
+            runs,
+            lastError: null,
+            lastSyncAt: Date.now(),
+          })
+        },
+        refresh: pollOnce,
+        reset() {
+          listeners.clear()
+          stop()
+          state = { runs: [], connection: 'idle', lastError: null, lastSyncAt: 0 }
+        },
+      }
+    }
+
+    const runsStore = createRunsStore()
+
+    function useRunsSnapshot() {
+      const [snapshot, setSnapshot] = useState(() => runsStore.getSnapshot())
+      useEffect(() => {
+        setSnapshot(runsStore.getSnapshot())
+        return runsStore.subscribe((next) => setSnapshot(next))
+      }, [])
+      return snapshot
+    }
+
     function statusBadge(status) {
       if (status === 'completed') {
         return h('span', { className: 'dsub-badge dsub-badge-ok' }, h('span', { className: 'dsub-dot' }), '已完成')
       }
       if (status === 'running') {
-        return h('span', { className: 'dsub-badge dsub-badge-run' }, h('span', { className: 'dsub-dot' }), '执行中')
+        return h('span', { className: 'dsub-badge dsub-badge-run' }, h('span', { className: 'dsub-dot dsub-dot-pulse' }), '执行中')
       }
       if (status === 'cancelled') {
         return h('span', { className: 'dsub-badge' }, '已中止')
@@ -99,19 +399,53 @@ window.__ModuleLoader__.load({
       return h('span', { className: 'dsub-badge dsub-badge-err' }, h('span', { className: 'dsub-dot' }), '失败')
     }
 
+    function renderActivityTimeline(activities) {
+      if (!Array.isArray(activities) || activities.length === 0) return null
+      return h(
+        'ul',
+        { className: 'dsub-timeline' },
+        ...activities.map((entry, idx) =>
+          h(
+            'li',
+            { key: `${entry.at || ''}-${idx}`, className: 'dsub-timeline-item' },
+            entry.at ? h('span', { className: 'dsub-timeline-time' }, formatClockTime(entry.at)) : null,
+            h(
+              'span',
+              {
+                className: `dsub-timeline-kind ${
+                  entry.kind === 'error'
+                    ? 'dsub-timeline-kind-error'
+                    : entry.kind === 'command'
+                      ? 'dsub-timeline-kind-command'
+                      : entry.kind === 'file'
+                        ? 'dsub-timeline-kind-file'
+                        : ''
+                }`,
+              },
+              ACTIVITY_KIND_LABELS[entry.kind] || entry.kind || '动态',
+            ),
+            h('span', null, entry.summary || ''),
+          ),
+        ),
+      )
+    }
+
     function SubconPanel(props) {
       ensureStyles()
       const isSummary = props && props.view === 'summary'
+      const runsSnapshot = useRunsSnapshot()
+      const runs = runsSnapshot.runs
 
       const [loading, setLoading] = useState(true)
       const [statusError, setStatusError] = useState(null)
       const [health, setHealth] = useState(null)
       const [activeChannels, setActiveChannels] = useState({ hasTools: false, hasSubagentProvider: false })
-      const [runs, setRuns] = useState([])
       const [draft, setDraft] = useState(null)
       const [saving, setSaving] = useState(false)
       const [saveNotice, setSaveNotice] = useState(null)
       const [checkingHealth, setCheckingHealth] = useState(false)
+      const [cancellingIds, setCancellingIds] = useState({})
+      const [nowMs, setNowMs] = useState(() => Date.now())
 
       const [previewTask, setPreviewTask] = useState('为订单模块补充取消订单接口，并补齐幂等性与非法状态单测')
       const [previewTaskType, setPreviewTaskType] = useState('engineering')
@@ -155,12 +489,16 @@ window.__ModuleLoader__.load({
       }, [])
 
       const loadStatus = useCallback(async (keepDraft) => {
+        const reqStartedAt = Date.now()
         try {
           const data = await apiRequest('/status')
           if (!mountedRef.current) return
           setHealth(data.health || null)
           setActiveChannels(data.activeChannels || { hasTools: false, hasSubagentProvider: false })
-          setRuns(Array.isArray(data.runs) ? data.runs : [])
+          const snap = runsStore.getSnapshot()
+          if (Array.isArray(data.runs) && (snap.connection !== 'live' || snap.lastSyncAt < reqStartedAt)) {
+            runsStore.setRuns(data.runs)
+          }
           if (!keepDraft) {
             syncDraftFromSettings(data.settings)
           }
@@ -177,18 +515,20 @@ window.__ModuleLoader__.load({
         void loadStatus(false)
       }, [loadStatus])
 
-      const hasRunningTask = useMemo(
-        () => runs.some((item) => item && item.status === 'running'),
+      const runningRuns = useMemo(
+        () => runs.filter((item) => item && item.status === 'running'),
         [runs],
       )
+      const hasRunningTask = runningRuns.length > 0
 
       useEffect(() => {
         if (isSummary || !hasRunningTask) return undefined
+        setNowMs(Date.now())
         const iv = setInterval(() => {
-          void loadStatus(true)
-        }, 2500)
+          setNowMs(Date.now())
+        }, 1000)
         return () => clearInterval(iv)
-      }, [hasRunningTask, isSummary, loadStatus])
+      }, [hasRunningTask, isSummary])
 
       if (isSummary) {
         if (loading) {
@@ -199,7 +539,10 @@ window.__ModuleLoader__.load({
         }
         const okText = health && health.ok ? `Codex 就绪 (${health.codexVersion || 'CLI'})` : 'Codex 未就绪'
         const modeText = draft ? `${draft.defaultSandbox} · ${draft.isolationMode ? '隔离' : '用户配置'}` : ''
-        return h('span', { className: 'dsub-summary' }, `${okText}${modeText ? ` · ${modeText}` : ''}`)
+        const runText = hasRunningTask
+          ? ` · ${runningRuns.length} 个任务执行中${runningRuns[0] && runningRuns[0].phaseText ? `（${runningRuns[0].phaseText}）` : ''}`
+          : ''
+        return h('span', { className: 'dsub-summary' }, `${okText}${modeText ? ` · ${modeText}` : ''}${runText}`)
       }
 
       const handleCheckHealth = async () => {
@@ -309,13 +652,22 @@ window.__ModuleLoader__.load({
       }
 
       const handleCancelRun = async (runId) => {
+        setCancellingIds((prev) => ({ ...prev, [runId]: true }))
         try {
           const data = await apiRequest('/cancel', { method: 'POST', body: { runId } })
           if (mountedRef.current && Array.isArray(data.runs)) {
-            setRuns(data.runs)
+            runsStore.setRuns(data.runs)
           }
         } catch (err) {
           if (mountedRef.current) setStatusError(err instanceof Error ? err.message : String(err))
+        } finally {
+          if (mountedRef.current) {
+            setCancellingIds((prev) => {
+              const next = { ...prev }
+              delete next[runId]
+              return next
+            })
+          }
         }
       }
 
@@ -323,7 +675,7 @@ window.__ModuleLoader__.load({
         try {
           const data = await apiRequest('/runs/clear', { method: 'POST', body: {} })
           if (mountedRef.current && Array.isArray(data.runs)) {
-            setRuns(data.runs)
+            runsStore.setRuns(data.runs)
           }
         } catch (err) {
           if (mountedRef.current) setStatusError(err instanceof Error ? err.message : String(err))
@@ -746,7 +1098,7 @@ window.__ModuleLoader__.load({
         // 4. 近期外包任务监控卡片
         h(
           'section',
-          { className: 'dsub-card' },
+          { className: 'dsub-card', 'data-testid': 'dsh-subcon-runs-card' },
           h(
             'div',
             { className: 'dsub-head' },
@@ -754,11 +1106,36 @@ window.__ModuleLoader__.load({
               'div',
               null,
               h('h3', { className: 'dsub-title' }, `近期外包任务监控（${runs.length}）`),
-              h('p', { className: 'dsub-subtitle' }, '实时追踪经由原生子代理或增强工具外包给 Codex 的任务，运行中可随时中止。'),
+              h(
+                'p',
+                { className: 'dsub-subtitle' },
+                '通过本地 SSE 实时追踪经由原生子代理或增强工具外包给 Codex 的任务进展，运行中可随时中止。',
+              ),
             ),
             h(
               'div',
               { className: 'dsub-actions' },
+              hasRunningTask
+                ? h(
+                    'span',
+                    { className: 'dsub-badge dsub-badge-run' },
+                    h('span', { className: 'dsub-dot dsub-dot-pulse' }),
+                    `执行中 ${runningRuns.length}`,
+                  )
+                : null,
+              h(
+                'span',
+                {
+                  className: `dsub-badge ${runsSnapshot.connection === 'live' ? 'dsub-badge-ok' : ''}`,
+                  'data-testid': 'dsh-subcon-connection-badge',
+                },
+                h('span', { className: 'dsub-dot' }),
+                runsSnapshot.connection === 'live'
+                  ? '实时连接'
+                  : runsSnapshot.connection === 'polling'
+                    ? '自动轮询'
+                    : '连接中',
+              ),
               h(
                 'button',
                 {
@@ -772,14 +1149,31 @@ window.__ModuleLoader__.load({
             ),
           ),
           runs.length === 0
-            ? h('div', { className: 'dsub-notice' }, '暂无外包记录。在 DSH 对话中调用 `codex_subcontract` 或 `subagent_codex_subcon` 后将在此实时显示。')
+            ? h(
+                'div',
+                { className: 'dsub-notice' },
+                '暂无外包记录。在 DSH 对话中触发 `codex_subcontract`、`codex_subcontract_resume`、`codex_subcontract_review` 或 `subagent_codex_subcon` 后将在此自动实时显示。',
+              )
             : h(
                 'div',
                 { className: 'dsub-run-list' },
-                ...runs.map((item) =>
-                  h(
+                ...runs.map((item) => {
+                  const isRunning = item.status === 'running'
+                  const elapsedSec = computeLiveElapsedSec(item, nowMs)
+                  const stageLabel = item.stage ? STAGE_LABELS[item.stage] || item.stage : null
+                  const routeLabel = item.route
+                    ? [item.route.model || item.route.provider, item.route.tier].filter(Boolean).join(' · ')
+                    : null
+                  const usageLabel = formatUsageSummary(item.usage)
+                  const activities = Array.isArray(item.recentActivities) ? item.recentActivities : []
+                  const isCancelling = Boolean(cancellingIds[item.runId])
+
+                  return h(
                     'div',
-                    { key: item.runId, className: 'dsub-run-item' },
+                    {
+                      key: item.runId,
+                      className: `dsub-run-item ${isRunning ? 'dsub-run-item-active' : ''}`,
+                    },
                     h(
                       'div',
                       { className: 'dsub-run-top' },
@@ -787,63 +1181,129 @@ window.__ModuleLoader__.load({
                         'div',
                         { className: 'dsub-badges' },
                         statusBadge(item.status),
+                        isRunning && stageLabel ? h('span', { className: 'dsub-badge' }, stageLabel) : null,
                         h('span', { className: 'dsub-badge' }, `${item.channel}:${item.operation}`),
-                        item.route && item.route.model
-                          ? h('span', { className: 'dsub-badge dsub-mono' }, item.route.model)
-                          : null,
-                        item.elapsedSec !== undefined
-                          ? h('span', { className: 'dsub-badge' }, `${item.elapsedSec}s`)
-                          : null,
+                        routeLabel ? h('span', { className: 'dsub-badge dsub-mono' }, routeLabel) : null,
+                        h(
+                          'span',
+                          { className: 'dsub-badge' },
+                          isRunning ? `已运行 ${formatElapsed(elapsedSec, true)}` : formatElapsed(elapsedSec, false),
+                        ),
                       ),
-                      item.status === 'running'
+                      isRunning && item.canCancel !== false
                         ? h(
                             'button',
                             {
                               className: 'dsub-btn dsub-btn-danger',
                               type: 'button',
+                              disabled: isCancelling,
                               onClick: () => void handleCancelRun(item.runId),
                             },
-                            '中止任务',
+                            isCancelling ? '中止中…' : '中止任务',
                           )
                         : null,
                     ),
                     h('div', { className: 'dsub-run-task' }, item.taskPreview),
+                    isRunning
+                      ? h(
+                          'div',
+                          { className: 'dsub-progress-box' },
+                          h('div', { className: 'dsub-progress-bar' }, h('div', { className: 'dsub-progress-bar-fill' })),
+                          h(
+                            'div',
+                            { className: 'dsub-phase-row' },
+                            h('span', { className: 'dsub-phase-text' }, item.phaseText || '正在执行 Codex 任务…'),
+                            item.lastEventAt
+                              ? h(
+                                  'span',
+                                  { className: 'dsub-timeline-time' },
+                                  `最近活动：${formatRelativeAgo(item.lastEventAt, nowMs)}`,
+                                )
+                              : null,
+                          ),
+                          item.activeCommand
+                            ? h('div', { className: 'dsub-cmd-line' }, `$ ${item.activeCommand}`)
+                            : null,
+                          item.latestMessage
+                            ? h('div', { className: 'dsub-latest-msg' }, item.latestMessage)
+                            : null,
+                        )
+                      : null,
                     h(
                       'div',
                       { className: 'dsub-run-meta' },
                       h('span', { className: 'dsub-mono' }, item.runId),
                       item.cwd ? h('span', { className: 'dsub-mono' }, item.cwd) : null,
-                      item.commandsTotal !== undefined ? h('span', null, `命令数: ${item.commandsTotal}`) : null,
+                      item.eventCount !== undefined ? h('span', null, `事件: ${item.eventCount}`) : null,
+                      item.commandsTotal !== undefined ? h('span', null, `命令: ${item.commandsTotal}`) : null,
+                      usageLabel ? h('span', null, usageLabel) : null,
                     ),
+                    isRunning && activities.length > 0
+                      ? renderActivityTimeline(activities)
+                      : !isRunning && activities.length > 0
+                        ? h(
+                            'details',
+                            { className: 'dsub-timeline-details' },
+                            h('summary', null, `查看执行时间线（${activities.length} 步）`),
+                            renderActivityTimeline(activities),
+                          )
+                        : null,
                     item.hint ? h('div', { className: 'dsub-notice dsub-notice-err' }, item.hint) : null,
                     !item.hint && item.outputPreview
                       ? h('pre', { className: 'dsub-pre' }, item.outputPreview)
                       : null,
-                  ),
-                ),
+                  )
+                }),
               ),
         ),
       )
     }
 
     function SubconSidebarIcon(props) {
+      ensureStyles()
       const size = (props && props.size) || 16
+      const runsSnapshot = useRunsSnapshot()
+      const runningRuns = useMemo(
+        () => runsSnapshot.runs.filter((item) => item && item.status === 'running'),
+        [runsSnapshot.runs],
+      )
+      const runningCount = runningRuns.length
+      const firstRunning = runningRuns[0]
+      const titleText = runningCount > 0
+        ? `Codex 外包执行中 (${runningCount})${firstRunning && firstRunning.phaseText ? `：${firstRunning.phaseText}` : ''}`
+        : 'Codex 外包'
+
       return h(
-        'svg',
-        {
-          width: size,
-          height: size,
-          viewBox: '0 0 24 24',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.85,
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-          'aria-hidden': 'true',
-        },
-        h('path', { d: 'M4.5 7.5L9 12L4.5 16.5' }),
-        h('path', { d: 'M11 16.5H19.5' }),
-        h('path', { d: 'M12 7.5H19.5M19.5 7.5L16.5 4.5M19.5 7.5L16.5 10.5' }),
+        'span',
+        { className: 'dsub-sidebar-icon-wrap', title: titleText },
+        h(
+          'svg',
+          {
+            width: size,
+            height: size,
+            viewBox: '0 0 24 24',
+            fill: 'none',
+            stroke: 'currentColor',
+            strokeWidth: 1.85,
+            strokeLinecap: 'round',
+            strokeLinejoin: 'round',
+            'aria-hidden': 'true',
+          },
+          h('path', { d: 'M4.5 7.5L9 12L4.5 16.5' }),
+          h('path', { d: 'M11 16.5H19.5' }),
+          h('path', { d: 'M12 7.5H19.5M19.5 7.5L16.5 4.5M19.5 7.5L16.5 10.5' }),
+        ),
+        runningCount > 0
+          ? h(
+              'span',
+              {
+                className: 'dsub-sidebar-badge',
+                'data-testid': 'dsh-subcon-running-badge',
+                'aria-label': `${runningCount} 个 Codex 外包任务执行中`,
+              },
+              runningCount > 9 ? '9+' : String(runningCount),
+            )
+          : null,
       )
     }
 
@@ -910,6 +1370,7 @@ window.__ModuleLoader__.load({
 
       if (typeof ctx.effect === 'function') {
         ctx.effect(() => () => {
+          runsStore.reset()
           for (const d of disposers.reverse()) {
             if (typeof d === 'function') d()
             else if (d && typeof d.dispose === 'function') d.dispose()
@@ -924,6 +1385,8 @@ window.__ModuleLoader__.load({
     exports.SubconPanel = SubconPanel
     exports.SubconMainPage = SubconMainPage
     exports.SubconSidebarIcon = SubconSidebarIcon
+    exports.createRunsStore = createRunsStore
+    exports.__runsStore = runsStore
     return module.exports
   },
 })
