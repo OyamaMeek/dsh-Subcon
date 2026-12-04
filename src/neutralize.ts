@@ -153,7 +153,7 @@ export function neutralizeText(text: string, enabled = true): NeutralizedText {
 
 /** 只做检测不改写，用于派单前自检与 dryRun 核对。 */
 export function findFramingMarkers(text: string): FramingHit[] {
-  return neutralizeText(text).hits
+  return [...neutralizeText(text).hits]
 }
 
 /** 批量中立化字符串数组（验收标准、文件备注等），保持顺序与空项语义。 */

@@ -10,4 +10,5 @@
 - 实际子进程测试覆盖事件转换、文本上限、自定义 provider 和隔离环境凭据脱敏、回调异常隔离及续跑、审查中止。
 - 工具、运行时和本地 HTTP 测试覆盖实时进度、并发中止、终态隔离、SSE 鉴权、连接限制、推送和卸载。独立 HTTP 检查收到 25 秒心跳，确认插件卸载后 SSE 收到 EOF。
 - `npm test` 43 项通过，涵盖设置重载后的配置恢复与运行记录清空。`git diff --check` 通过，`src/client.js` 无改动。
-- `tsc --noEmit` 仅报告 `src/neutralize.ts:156` 的 TS4104，同一编译器在改动前基线复现该诊断。
+- `npm run typecheck`（TypeScript 5.9.3 + @types/node 22.20.7，tsconfig `types: ["node"]`）退出码 0，无诊断；`src/neutralize.ts:156` 的 TS4104 已消除。
+- `npm test` 50/50 通过；`node --check src/client.js` 通过。客户端新增用例在移除 `clearInterval(pollTimer)` 或 `controller?.abort()` 时会失败，确认覆盖真实回归。

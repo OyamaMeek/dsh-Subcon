@@ -398,6 +398,8 @@ export interface ResolvedSubagentStartRequest {
   readonly cwd: string
   readonly signal?: AbortSignal
   readonly outputSchema?: Readonly<Record<string, unknown>>
+  readonly label?: string
+  readonly parent?: unknown
   readonly [key: string]: unknown
 }
 
@@ -437,6 +439,8 @@ export interface ToolParameterSchema {
 }
 
 export interface DshToolRunContext {
+  readonly callId?: string
+  readonly sessionId?: string
   readonly signal?: AbortSignal
   readonly agent?: unknown
   readonly cwd?: string

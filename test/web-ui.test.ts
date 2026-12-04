@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer, request, type IncomingMessage, type RequestOptions } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { after, before, describe, it } from 'node:test'
+import { after, before, describe, it, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import vm from 'node:vm'
 import { apply, CodexSubconProvider, createSubconTools, registerSubconWebApi, SubconRuntimeState, WEB_ROUTE_PREFIX } from '../src/index.ts'
@@ -305,13 +305,16 @@ describe('runtime state persistence & web API security/lifecycle', () => {
     const signal = AbortSignal.timeout(10_000)
     const tools = createSubconTools(ctx, state.getConfig(), { runtimeState: state, defineTool: (def) => def })
     const execTool = (name: string, args: Record<string, string | boolean>) =>
-      tools.find((tool) => tool.name === name)!.execute({ cwd: process.cwd(), ...args }, { signal })
+      tools.find((tool) => tool.name === name)!.execute(
+        { cwd: process.cwd(), ...args },
+        { signal, callId: `call-${name}`, agent: { id: 'dsh-sess-test' } },
+      )
     const provider = new CodexSubconProvider(state.getConfig(), state)
     const channels = [
       ['tool', 'subcontract', () => execTool('codex_subcontract', { task: '查看进度' })],
       ['tool', 'resume', () => execTool('codex_subcontract_resume', { sessionId: SESSION_ID, feedback: '继续' })],
       ['tool', 'review', () => execTool('codex_subcontract_review', { focus: '检查' })],
-      ['subagent', 'subcontract', () => provider.start({ cwd: process.cwd(), signal, prompt: '查看进度' }).result],
+      ['subagent', 'subcontract', () => provider.start({ cwd: process.cwd(), signal, prompt: '查看进度', parent: { id: 'dsh-sess-test' } }).result],
     ] as const
     const starting: TrackedRunRecord[] = []
     const subscribe = state.subscribeRuns((runs) => {
@@ -333,6 +336,8 @@ describe('runtime state persistence & web API security/lifecycle', () => {
           const active = await Promise.race([promise, Promise.resolve(output).then(() => assert.fail('进程提前结束'))])
           assert.equal(active.channel, channel)
           assert.equal(active.operation, operation)
+          assert.equal(active.dshSessionId, 'dsh-sess-test')
+          if (channel === 'tool') assert.match(active.callId ?? '', /^call-codex_subcontract/)
           assert.equal(active.canCancel, true)
           assert.equal(active.route?.provider, 'openai')
           assert.equal(active.sessionId, SESSION_ID)
@@ -603,6 +608,7 @@ describe('browser client bundle (src/client.js)', () => {
       Date,
       Math,
       JSON,
+      AbortController: globalThis.AbortController,
       setTimeout,
       clearTimeout,
       setInterval,
@@ -694,19 +700,26 @@ describe('browser client bundle (src/client.js)', () => {
     assert.equal(mountedSlots.has('plugins.bundle.config:dsh-subcon'), true)
     assert.equal(mountedSlots.has('plugins.row.config:dsh-subcon#dsh-subcon'), true)
     assert.equal(mountedSlots.has('plugins.item:dsh-subcon'), true)
+    assert.equal(mountedSlots.has('tool.call.toolview:codex_subcontract'), true)
+    assert.equal(mountedSlots.has('tool.call.toolview:codex_subcontract_resume'), true)
+    assert.equal(mountedSlots.has('tool.call.toolview:codex_subcontract_review'), true)
+    assert.equal(mountedSlots.has('tool.call.toolview:subagent_codex_subcon'), true)
+    assert.equal(mountedSlots.has('conversation.input.dock:dsh-subcon-live'), true)
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(mountedSlots.get('tool.call.toolview:codex_subcontract').opts.inject('sess-42'))),
+      { sessionId: 'sess-42' },
+    )
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(mountedSlots.get('conversation.input.dock:dsh-subcon-live').opts.inject('sess-42'))),
+      { sessionId: 'sess-42' },
+    )
 
     for (const fn of cleanups) fn()
     assert.equal(mountedSlots.size, 0)
   })
 
-  it('shares one EventSource connection, falls back to polling on error, and cleans up on last unsubscribe', async () => {
-    const createdSources: Array<{
-      url: string
-      closed: boolean
-      listeners: Map<string, Array<(evt: any) => void>>
-      emit(type: string, evt?: any): void
-      close(): void
-    }> = []
+  function loadRunsStore(t: TestContext, fetch: (url: string, options: { signal: AbortSignal }) => Promise<unknown>) {
+    const createdSources: FakeEventSource[] = []
 
     class FakeEventSource {
       readonly url: string
@@ -729,6 +742,28 @@ describe('browser client bundle (src/client.js)', () => {
       }
     }
 
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+    const { setInterval: scheduleInterval, clearInterval: cancelInterval } = globalThis
+    const activeIntervals = new Set<ReturnType<typeof setInterval>>()
+    const { createRunsStore } = loadClientBundle({
+      EventSource: FakeEventSource,
+      fetch,
+      setInterval(callback: () => void, delayMs: number) {
+        const handle = scheduleInterval(callback, delayMs)
+        activeIntervals.add(handle)
+        return handle
+      },
+      clearInterval(handle: ReturnType<typeof setInterval>) {
+        cancelInterval(handle)
+        activeIntervals.delete(handle)
+      },
+    })
+    const store = createRunsStore()
+    t.after(() => store.reset())
+    return { store, createdSources, activeIntervals }
+  }
+
+  it('shares one EventSource connection, falls back to polling on error, and cleans up on last unsubscribe', async (t) => {
     let fetchCalls = 0
     const fakeFetch = async (url: string) => {
       fetchCalls += 1
@@ -745,12 +780,7 @@ describe('browser client bundle (src/client.js)', () => {
       }
     }
 
-    const exported = loadClientBundle({
-      EventSource: FakeEventSource,
-      fetch: fakeFetch,
-    })
-
-    const store = exported.createRunsStore()
+    const { store, createdSources, activeIntervals } = loadRunsStore(t, fakeFetch)
     const snapshotsA: any[] = []
     const snapshotsB: any[] = []
 
@@ -775,15 +805,97 @@ describe('browser client bundle (src/client.js)', () => {
     createdSources[0]!.emit('error')
     assert.equal(createdSources[0]!.closed, true)
     assert.equal(store.getSnapshot().connection, 'polling')
-    await delay(10)
+    assert.equal(activeIntervals.size, 1)
+    await new Promise<void>((resolve) => setImmediate(resolve))
     assert.equal(fetchCalls, 1)
     assert.equal(store.getSnapshot().runs[0].runId, 'poll-1')
 
     // 退订全部订阅者后释放资源
     unsubA()
+    assert.equal(activeIntervals.size, 1)
     unsubB()
+    assert.equal(activeIntervals.size, 0, 'last unsubscribe must clear the polling interval')
     assert.equal(store.getSnapshot().connection, 'idle')
-    store.reset()
+    t.mock.timers.tick(3000)
+    assert.equal(createdSources.length, 1)
+    assert.equal(fetchCalls, 1)
+  })
+
+  it('ignores an in-flight status poll that resolves after the SSE reconnect snapshot', async (t) => {
+    let releasePoll!: () => void
+    const pollPending = new Promise<void>((resolve) => { releasePoll = resolve })
+    const running = { runId: 'run-1', status: 'running' }
+    const completed = { ...running, status: 'completed' }
+    let fetchCalls = 0
+    const { store, createdSources, activeIntervals } = loadRunsStore(t, async (url) => {
+      assert.equal(url, '/dsh-subcon/status')
+      fetchCalls += 1
+      await pollPending
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, runs: [running] }
+        },
+      }
+    })
+    const snapshots: unknown[] = []
+    const unsubscribe = store.subscribe((snapshot: unknown) => snapshots.push(snapshot))
+    createdSources[0]!.emit('runs', { data: JSON.stringify({ runs: [running] }) })
+    assert.equal(fetchCalls, 0)
+    createdSources[0]!.emit('error')
+    assert.equal(fetchCalls, 1)
+    assert.equal(activeIntervals.size, 1)
+
+    t.mock.timers.tick(2000)
+    assert.equal(createdSources.length, 2)
+    assert.equal(activeIntervals.size, 1)
+    createdSources[1]!.emit('runs', { data: JSON.stringify({ runs: [completed] }) })
+    assert.equal(activeIntervals.size, 0, 'reconnect snapshot must clear the polling interval')
+    const liveSnapshot = store.getSnapshot()
+    assert.equal(liveSnapshot.connection, 'live')
+    assert.equal(liveSnapshot.runs[0].status, 'completed')
+    const notifications = snapshots.length
+
+    releasePoll()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(store.getSnapshot().runs[0].status, 'completed')
+    assert.equal(store.getSnapshot(), liveSnapshot)
+    assert.equal(snapshots.length, notifications)
+
+    t.mock.timers.tick(3000)
+    assert.equal(fetchCalls, 1)
+    unsubscribe()
+    unsubscribe()
+    assert.equal(createdSources[1]!.closed, true)
+    assert.equal(store.getSnapshot().connection, 'idle')
+  })
+
+  it('aborts the in-flight status request on an SSE reconnect snapshot without recording an error', async (t) => {
+    let pollSignal: AbortSignal | undefined
+    const { store, createdSources } = loadRunsStore(t, (url, { signal }) => {
+      assert.equal(url, '/dsh-subcon/status')
+      pollSignal = signal
+      return new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    })
+
+    store.subscribe(() => {})
+    createdSources[0]!.emit('error')
+    assert.ok(pollSignal instanceof globalThis.AbortSignal)
+    assert.equal(pollSignal.aborted, false)
+
+    t.mock.timers.tick(2000)
+    assert.equal(createdSources.length, 2)
+    createdSources[1]!.emit('runs', { data: JSON.stringify({ runs: [] }) })
+    assert.equal(pollSignal.aborted, true, 'reconnect snapshot must abort the pending status request')
+
+    const liveSnapshot = store.getSnapshot()
+    assert.equal(liveSnapshot.connection, 'live')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(store.getSnapshot().lastError, null)
+    assert.equal(store.getSnapshot(), liveSnapshot)
   })
 
   it('renders sidebar running badge, checklist steps card, and 4-dot live status in SubconPanel', () => {
@@ -901,6 +1013,171 @@ describe('browser client bundle (src/client.js)', () => {
     assert.equal(findNodes(panelTree, (n) => n.props && n.props['data-step-status'] === 'in_progress').length, 1)
     assert.ok(findNodes(panelTree, (n) => n.type === 'details').length >= 2)
 
+    store.reset()
+  })
+
+  it('renders checklist progress inline in conversation tool calls and coordinates fallback dock without duplication', () => {
+    const exported = loadClientBundle()
+    const store = exported.__runsStore
+    const visStore = exported.__inlineVisibilityStore
+    const nowIso = new Date().toISOString()
+    const started3m29sAgo = new Date(Date.now() - 209_000).toISOString()
+
+    // 1) preparing 阶段在对话内显示准备中步骤卡与 4 点指示器
+    store.setRuns([])
+    const prepTree = exported.SubconToolCallView({
+      callId: 'call-prep-1',
+      toolName: 'codex_subcontract',
+      phase: 'preparing',
+      sessionId: 'sess-A',
+      block: {
+        callId: 'call-prep-1',
+        name: 'codex_subcontract',
+        phase: 'preparing',
+        argsRaw: '{"task":"整理 C++ 笔记',
+      },
+    })
+    assert.match(collectText(prepTree), /正在准备 Codex/)
+    assert.equal(findNodes(prepTree, (n) => n.props && n.props['data-testid'] === 'dsh-subcon-four-dots').length, 1)
+
+    // 2) start 阶段按 callId 精确匹配并发任务，渲染完整步骤清单与 4 点运行状态栏
+    store.setRuns([
+      {
+        runId: 'run-a',
+        callId: 'call-a',
+        dshSessionId: 'sess-A',
+        channel: 'tool',
+        operation: 'subcontract',
+        status: 'running',
+        taskPreview: '整理 C++ 笔记并核对代码',
+        cwd: '/repo',
+        startedAt: started3m29sAgo,
+        lastEventAt: nowIso,
+        stage: 'running_command',
+        phaseText: '执行命令：g++ demo.cpp',
+        activeCommand: 'g++ demo.cpp && ./a.out',
+        canCancel: true,
+        steps: [
+          { text: '查看 C++ 照片和现有 Python 笔记格式', status: 'completed' },
+          { text: '编写 C++ 笔记 md', status: 'completed' },
+          { text: '编译运行示例代码并核对', status: 'in_progress' },
+        ],
+        recentActivities: [],
+      },
+      {
+        runId: 'run-b',
+        callId: 'call-b',
+        dshSessionId: 'sess-B',
+        channel: 'tool',
+        operation: 'subcontract',
+        status: 'running',
+        taskPreview: '另一个会话任务',
+        cwd: '/repo',
+        startedAt: nowIso,
+        lastEventAt: nowIso,
+        stage: 'thinking',
+        phaseText: '分析其他会话',
+        canCancel: true,
+        steps: [{ text: '其他会话步骤', status: 'in_progress' }],
+        recentActivities: [],
+      },
+      {
+        runId: 'run-sub-1',
+        dshSessionId: 'sess-A',
+        channel: 'subagent',
+        operation: 'subcontract',
+        status: 'running',
+        taskPreview: '后台子代理核对测试',
+        cwd: '/repo',
+        startedAt: started3m29sAgo,
+        lastEventAt: nowIso,
+        stage: 'editing',
+        phaseText: '修改文件：src/demo.ts',
+        canCancel: true,
+        steps: [
+          { text: '读取测试基线', status: 'completed' },
+          { text: '修复边界用例', status: 'in_progress' },
+        ],
+        recentActivities: [],
+      },
+    ])
+
+    const liveInlineTree = exported.SubconToolCallView({
+      callId: 'call-a',
+      toolName: 'codex_subcontract',
+      phase: 'start',
+      sessionId: 'sess-A',
+      block: {
+        callId: 'call-a',
+        name: 'codex_subcontract',
+        argsRaw: JSON.stringify({ task: '整理 C++ 笔记并核对代码' }),
+      },
+    })
+    const liveInlineText = collectText(liveInlineTree)
+    assert.match(liveInlineText, /查看 C\+\+ 照片和现有 Python 笔记格式/)
+    assert.match(liveInlineText, /编译运行示例代码并核对/)
+    assert.match(liveInlineText, /正在运行 命令 3分钟 29秒/)
+    assert.match(liveInlineText, /中止任务/)
+    assert.doesNotMatch(liveInlineText, /其他会话步骤/)
+
+    // 3) subagent_codex_subcon 在 result（activation 回执）阶段仍实时呈现后台 Codex 进度
+    const subagentInlineTree = exported.SubconToolCallView({
+      callId: 'call-sub-1',
+      toolName: 'subagent_codex_subcon',
+      phase: 'result',
+      sessionId: 'sess-A',
+      block: {
+        kind: 'result',
+        callId: 'call-sub-1',
+        call: {
+          name: 'subagent_codex_subcon',
+          argsRaw: JSON.stringify({ description: '后台子代理核对测试', prompt: '核对所有测试' }),
+        },
+        content: [{ type: 'text', text: '{"kind":"activation","subagentId":"child-1"}' }],
+      },
+    })
+    const subagentText = collectText(subagentInlineTree)
+    assert.match(subagentText, /读取测试基线/)
+    assert.match(subagentText, /修复边界用例/)
+    assert.match(subagentText, /正在编辑 文件 3分钟 29秒/)
+
+    // 4) 对话输入框上方 Dock 仅展示当前会话且内联卡片不可见的运行任务（自动去重、按会话隔离）
+    visStore.reset()
+    const dockWhenFolded = exported.SubconConversationDock({ sessionId: 'sess-A' })
+    const dockFoldedText = collectText(dockWhenFolded)
+    assert.match(dockFoldedText, /编译运行示例代码并核对/)
+    assert.match(dockFoldedText, /修复边界用例/)
+    assert.doesNotMatch(dockFoldedText, /其他会话步骤/)
+
+    // 标记两个内联卡片可见后，Dock 返回 null 避免重复展示
+    visStore.setVisible('run-a', true)
+    visStore.setVisible('run-sub-1', true)
+    assert.equal(exported.SubconConversationDock({ sessionId: 'sess-A' }), null)
+
+    // 5) 历史会话重载（内存中无运行记录）时，result 阶段仍展示干净已完成卡片与从正文解析的耗时
+    store.setRuns([])
+    const historyTree = exported.SubconToolCallView({
+      callId: 'call-old-1',
+      toolName: 'codex_subcontract',
+      phase: 'result',
+      sessionId: 'sess-A',
+      block: {
+        kind: 'result',
+        callId: 'call-old-1',
+        call: {
+          name: 'codex_subcontract',
+          argsRaw: JSON.stringify({ task: '补充单测覆盖率' }),
+        },
+        content: [{ type: 'text', text: '[codex:subcontract] status=ok | provider=openai | tier=senior | elapsed=18.2s\n\n全部通过' }],
+        isError: false,
+      },
+    })
+    const historyText = collectText(historyTree)
+    assert.match(historyText, /补充单测覆盖率/)
+    assert.match(historyText, /已完成 · 18秒/)
+    assert.match(historyText, /查看详情/)
+
+    visStore.reset()
     store.reset()
   })
 })

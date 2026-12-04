@@ -12,7 +12,7 @@ DeepSeek Harness（`dsh`）双通道插件：将 `dsh` 中的子任务自动包�
    - **通道 1 — 原生 `SubagentProvider`（`ctx.subagents`）**：默认注册名为 `codex-subcon` 的一次性外部子代理 Provider（支持原生 `ContentBlock[]`、返回唯一 `run.id`、支持 `outputSchema` 校验、`AbortSignal` 与 `run.dispose()`），配套 `cordis.patch.yml` 自动挂载 `@deepseek-ai/dsh-tool-subagent`（`maxDepth: provider-managed`、`backgroundMode: one-shot`、`toolName: subagent_codex_subcon`）。
    - **通道 2 — 增强外包工具集（`ctx.tools`）**：注册 `codex_subcontract`、`codex_subcontract_resume`（校验 UUID 并显式 `-C <cwd>` 续跑）、`codex_subcontract_review`（普通审查走 `codex exec review`，结构化审查走只读 `codex exec --output-schema` 并校验结果）、`codex_subcontract_health` 四个工具，遵循 DSH 0.2.x `defineTool` 契约并支持零配额 `dryRun`。
    - **通道 3 — 动态系统提示词指引（`ctx.systemPrompt`）**：仅按当前作用域实际已挂载的入口动态生成外包协作 SOP，并在插件卸载时通过 Cordis Fiber `.dispose()` 与 `retirement` 优雅退场。
-   - **通道 4 — 原生插件管理界面与实时进度监控（`dsh.client` + `ctx.webServer`）**：在 DeepSeek Harness 左侧导航栏「Codex 外包」与「插件管理」中提供可视化控制台，支持零配额健康体检、外包参数热配置持久化（`$DSH_HOME/dsh-subcon-settings.json`，保存即生效无需重启）、常规请求包装 Dry-Run 预览，以及基于本地鉴权 SSE（`GET /dsh-subcon/events`，断线自动降级轮询）的**实时进度追踪**——左侧栏图标显示运行中任务角标与当前阶段悬停摘要，监控卡片实时呈现阶段、当前执行命令、活动时间线、每秒计时、Token 用量与全通道（`subcontract` / `resume` / `review` / `subagent`）一键中止。
+   - **通道 4 — 原生插件管理界面与实时进度监控（`dsh.client` + `ctx.webServer`）**：在 DeepSeek Harness 左侧导航栏「Codex 外包」与「插件管理」中提供可视化控制台，支持零配额健康体检、外包参数热配置持久化（`$DSH_HOME/dsh-subcon-settings.json`，保存即生效无需重启）、常规请求包装 Dry-Run 预览，以及[实时进度追踪与任务中止](#实时进度与界面)。
    - **Cordis 4.x 兼容**：`Config` 导出满足 Standard Schema v1（`Config['~standard'].validate()`），可直接由 `ctx.plugin()` 加载校验。
 3. **零侵入与工程级健壮性（借鉴 `codex-orchestrator`）**
    - 默认启用 `--ignore-user-config` 与 `--ephemeral`，复用本机 `~/.codex/auth.json` 登录态，**绝不修改 `~/.codex/config.toml`、`~/.codex/AGENTS.md` 或污染日常 Codex 历史**（若需使用 Codex 原生 `--worktree`，需显式开启 `useUserConfig: true` 与 `persistSession: true`，插件会提前拦截冲突组合）。
@@ -29,6 +29,12 @@ DeepSeek Harness（`dsh`）双通道插件：将 `dsh` 中的子任务自动包�
 ## 快速验证（零配额）
 
 ```bash
+# 安装项目依赖，包括类型检查所需的 TypeScript 和 Node.js 类型声明
+npm install
+
+# 对 src/ 和 test/ 下的 TypeScript 文件做类型检查，不生成构建文件
+npm run typecheck
+
 # 运行全部单元测试与 mock 子进程集成测试
 npm test
 
@@ -38,6 +44,13 @@ npm run health
 # 预览包装后的常规请求与实际 codex exec 命令行
 node src/cli.ts dry-run "为订单模块补充取消订单接口并补齐单测"
 ```
+
+## 实时进度与界面
+
+- **本地 SSE 与断线轮询**：侧边栏和监控面板通过同一个前端状态存储共享 `GET /dsh-subcon/events` 连接。接口只接受本地回环请求，并在请求带有 `Origin` 时校验同源。连接建立时和运行记录更新时，服务端通过 `runs` 事件发送任务列表快照。连接失败或断开时，前端每 3 秒轮询 `GET /dsh-subcon/status` 的 `runs` 字段，并尝试重连。恢复推送后停止轮询。浏览器缺少 `EventSource` 时直接轮询。
+- **侧边栏运行角标**：「Codex 外包」图标显示运行中的任务数，超过 9 个时显示 `9+`。悬停可查看任务总数和列表中首个运行任务的当前阶段摘要（`phaseText`）。
+- **监控面板**：后端将 Codex 的 `todo_list`、`plan`、`update_plan` 项和 `plan.updated` 事件解析为 `RunProgressStep`，通过运行记录的 `steps` 字段提供给前端。缺少计划步骤时，前端从近期活动（`recentActivities`）中合并连续重复项，并结合当前阶段生成清单。圆角清单卡片用镂空勾选表示已完成、旋转圆环表示进行中、空心圆表示未开始。任务运行时，卡片底部显示珊瑚橙 4 点动画和每秒更新的中文耗时，例如「正在运行 命令 3分钟 29秒」。启用 `prefers-reduced-motion` 时，步骤圆环、4 点指示器和侧边栏角标停用动画。展开详情可查看当前命令（`activeCommand`）、活动时间线，以及收到的 Token 用量（`usage`）。
+- **全通道中止**：原生子代理任务，以及通过增强工具发起的外包、续跑和审查任务，运行时均可在各自卡片点击「中止任务」。前端通过 `POST /dsh-subcon/cancel` 提交对应的 `runId`，后端调用该任务的中止回调。
 
 ## 安装到 DeepSeek Harness (`dsh`)
 
@@ -104,9 +117,15 @@ dsh plugin --profile <你的profile名称，例如 web 或 cli> add link:/绝对
 ## 目录结构
 
 ```text
+├── README.md                   # 项目说明、验证与安装方式
+├── assets/
+│   └── icon.svg                # package.json 声明的插件图标
 ├── cordis.patch.yml            # DSH Bundle 默认挂载层
-├── package.json                # ESM + dsh.bundle 清单与宽松 peerDependencies
+├── package.json                # ESM、DSH Bundle、peerDependencies 与验证脚本
 ├── schemas/                    # 可选结构化报告 JSON Schema（engineering / general / review）
+│   ├── general_report.schema.json
+│   ├── review_report.schema.json
+│   └── subcontract_report.schema.json
 ├── src/
 │   ├── index.ts                # Cordis 插件主入口（name / Config / apply）
 │   ├── types.ts                # 插件配置、执行结果与 DSH 宿主结构化类型
@@ -115,11 +134,22 @@ dsh plugin --profile <你的profile名称，例如 web 或 cli> add link:/绝对
 │   ├── neutralize.ts           # 派单措辞中立化规则（攻防/逆向语境 → 常规工程表述）
 │   ├── codex-cli.ts            # 跨平台 codex 探测、TOML 编码与 CLI 参数构建
 │   ├── redaction.ts            # 凭据隔离键收集与全链路脱敏
-│   ├── jsonl.ts                # JSONL 事件流解析、JSON 容错提取与错误分类
+│   ├── jsonl.ts                # JSONL 事件流与计划步骤解析、JSON 容错提取与错误分类
 │   ├── runner.ts               # 子进程调度、双段超时、进程树终止与健康检查
+│   ├── schema-validator.ts     # 按 JSON Schema 校验 Codex 的结构化输出
 │   ├── subagent-provider.ts    # DSH 原生 SubagentProvider / SubagentRun 实现
 │   ├── tools.ts                # DSH 工具注册（subcontract / resume / review / health）
 │   ├── system-prompt.ts        # DSH systemPrompt SOP 注册与 retirement
+│   ├── runtime-state.ts        # 热配置持久化、运行记录、进度订阅与中止回调
+│   ├── web-api.ts              # 本地 Web API 路由、SSE 进度推送与中止请求处理
+│   ├── client.js               # DSH Web 插件界面、共享 SSE 状态存储与轮询降级
 │   └── cli.ts                  # 本地零配额体检与 dry-run 预览 CLI
-└── test/                       # 单元测试与真实子进程 mock 集成测试
+├── test/                       # 单元测试与真实子进程 mock 集成测试
+│   ├── config-routing.test.ts
+│   ├── neutralize.test.ts
+│   ├── packager.test.ts
+│   ├── plugin.test.ts
+│   ├── runner.test.ts
+│   └── web-ui.test.ts
+└── tsconfig.json               # TypeScript 编译与类型检查配置
 ```

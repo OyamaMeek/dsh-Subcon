@@ -59,6 +59,8 @@ export type TrackedRunChannel = 'subagent' | 'tool'
 
 export interface TrackedRunRecord {
   readonly runId: string
+  readonly callId?: string
+  readonly dshSessionId?: string
   readonly channel: TrackedRunChannel
   readonly operation: 'subcontract' | 'resume' | 'review'
   readonly status: TrackedRunStatus
@@ -109,6 +111,19 @@ const ALLOWED_OVERRIDE_KEYS = new Set<keyof UiRuntimeOverrides>([
 export function defaultSettingsFilePath(env: Readonly<Record<string, string | undefined>> = process.env): string {
   const home = env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh')
   return path.join(home, 'dsh-subcon-settings.json')
+}
+
+export function extractDshSessionId(source: unknown): string | undefined {
+  if (!source || typeof source !== 'object') return undefined
+  const obj = source as Record<string, unknown>
+  const session = obj.session && typeof obj.session === 'object' ? (obj.session as Record<string, unknown>) : undefined
+  const header = session?.header && typeof session.header === 'object' ? (session.header as Record<string, unknown>) : undefined
+  for (const candidate of [session?.id, header?.id, obj.sessionId, obj.id]) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim()
+    }
+  }
+  return undefined
 }
 
 function sanitizeOverrides(raw: unknown): UiRuntimeOverrides {
@@ -312,6 +327,8 @@ export class SubconRuntimeState {
 
   beginRun(params: {
     readonly runId?: string
+    readonly callId?: string
+    readonly dshSessionId?: string
     readonly channel: TrackedRunChannel
     readonly operation: 'subcontract' | 'resume' | 'review'
     readonly taskPreview: string
@@ -326,9 +343,17 @@ export class SubconRuntimeState {
     if (this.runs.some((run) => run.runId === runId) || this.pendingCancellations.has(runId)) {
       throw new Error('dsh-subcon: 运行记录 ID 已存在。')
     }
+    const callId = typeof params.callId === 'string' && params.callId.trim()
+      ? clipPreview(params.callId, secrets, 160)
+      : undefined
+    const dshSessionId = typeof params.dshSessionId === 'string' && params.dshSessionId.trim()
+      ? clipPreview(params.dshSessionId, secrets, 160)
+      : undefined
     const at = new Date().toISOString()
     const record: TrackedRunRecord = {
       runId,
+      ...(callId ? { callId } : {}),
+      ...(dshSessionId ? { dshSessionId } : {}),
       channel: params.channel,
       operation: params.operation,
       status: 'running',

@@ -96,6 +96,12 @@ window.__ModuleLoader__.load({
 .dsub-timeline-details[open] summary{margin-bottom:8px}
 .dsub-details-body{display:flex;flex-direction:column;gap:8px}
 .dsub-dot-pulse{animation:dsub-pulse 1.5s ease-in-out infinite}
+.dsub-chat-progress{display:flex;flex-direction:column;gap:8px;margin:6px 0 8px;max-width:680px}
+.dsub-chat-dock{display:flex;flex-direction:column;gap:10px;margin:0 0 10px;width:100%;box-sizing:border-box}
+.dsub-chat-dock-item{display:flex;flex-direction:column;gap:8px}
+.dsub-chat-result-toggle{appearance:none;border:none;background:transparent;padding:0;margin:0;cursor:pointer;font-size:12px;color:var(--dsw-alias-label-secondary,rgba(156,163,175,.85));transition:color .15s ease}
+.dsub-chat-result-toggle:hover{color:var(--dsw-alias-label-primary,inherit)}
+.dsub-chat-output-wrap{display:flex;flex-direction:column;gap:8px;margin-top:2px}
 .dsub-sidebar-icon-wrap{position:relative;display:inline-flex;align-items:center;justify-content:center;line-height:0}
 .dsub-sidebar-badge{position:absolute;top:-5px;right:-6px;min-width:14px;height:14px;padding:0 3px;box-sizing:border-box;border-radius:999px;background:#e07855;color:#fff;font-size:9.5px;font-weight:700;line-height:14px;text-align:center;box-shadow:0 0 0 1.5px var(--dsw-alias-surface-primary,#fff);animation:dsub-pulse 1.6s ease-in-out infinite}
 @keyframes dsub-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
@@ -120,11 +126,13 @@ window.__ModuleLoader__.load({
         method: (options && options.method) || 'GET',
         headers: options && options.body ? { 'content-type': 'application/json' } : undefined,
         body: options && options.body ? JSON.stringify(options.body) : undefined,
+        signal: options?.signal,
       })
       let data = {}
       try {
         data = await res.json()
-      } catch {
+      } catch (err) {
+        if (options?.signal?.aborted) throw err
         data = {}
       }
       if (!res.ok || !data.ok) {
@@ -176,15 +184,17 @@ window.__ModuleLoader__.load({
     }
 
     function formatLiveStatusText(item, elapsedSec) {
-      const duration = formatChineseDuration(elapsedSec)
+      const hasDuration = typeof elapsedSec === 'number' && Number.isFinite(elapsedSec)
+      const duration = formatChineseDuration(hasDuration ? elapsedSec : 0)
       if (!item) return `正在运行 任务 ${duration}`
       if (item.status === 'running') {
         const prefix = LIVE_STAGE_TEXT[item.stage] || '正在运行 任务'
         return `${prefix} ${duration}`
       }
-      if (item.status === 'completed') return `已完成 · ${duration}`
-      if (item.status === 'cancelled') return `已中止 · ${duration}`
-      return `执行失败 · ${duration}`
+      const suffix = hasDuration ? ` · ${duration}` : ''
+      if (item.status === 'completed') return `已完成${suffix}`
+      if (item.status === 'cancelled') return `已中止${suffix}`
+      return `执行失败${suffix}`
     }
 
     function formatActivityStepText(entry) {
@@ -283,13 +293,13 @@ window.__ModuleLoader__.load({
     function computeLiveElapsedSec(item, nowMs) {
       if (!item) return 0
       if (item.status !== 'running') {
-        return typeof item.elapsedSec === 'number' ? item.elapsedSec : 0
+        return typeof item.elapsedSec === 'number' && Number.isFinite(item.elapsedSec) ? item.elapsedSec : null
       }
       const started = Date.parse(item.startedAt || '')
       if (Number.isFinite(started)) {
         return Math.max(0, (nowMs - started) / 1000)
       }
-      return typeof item.elapsedSec === 'number' ? item.elapsedSec : 0
+      return typeof item.elapsedSec === 'number' && Number.isFinite(item.elapsedSec) ? item.elapsedSec : 0
     }
 
     function formatRelativeAgo(iso, nowMs) {
@@ -331,7 +341,8 @@ window.__ModuleLoader__.load({
       let reconnectTimer = null
       let pollTimer = null
       let reconnectAttempt = 0
-      let pollingInFlight = false
+      let epoch = 0
+      let pollController = null
       let active = false
 
       const emit = () => {
@@ -349,17 +360,6 @@ window.__ModuleLoader__.load({
         emit()
       }
 
-      const clearTimers = () => {
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer)
-          reconnectTimer = null
-        }
-        if (pollTimer) {
-          clearInterval(pollTimer)
-          pollTimer = null
-        }
-      }
-
       const closeSse = () => {
         if (eventSource) {
           try {
@@ -372,37 +372,43 @@ window.__ModuleLoader__.load({
       }
 
       const pollOnce = async () => {
-        if (!active || pollingInFlight) return
-        pollingInFlight = true
+        if (!active || state.connection === 'live' || pollController) return
+        const requestEpoch = epoch
+        const controller = new AbortController()
+        pollController = controller
         try {
-          const data = await apiRequest('/status')
-          if (!active) return
+          const data = await apiRequest('/status', { signal: controller.signal })
+          if (requestEpoch !== epoch) return
           updateState({
             runs: Array.isArray(data.runs) ? data.runs : [],
             lastError: null,
             lastSyncAt: Date.now(),
-            connection: state.connection === 'live' ? 'live' : 'polling',
+            connection: 'polling',
           })
         } catch (err) {
-          if (!active) return
+          if (requestEpoch !== epoch || err?.name === 'AbortError') return
           updateState({
             lastError: err instanceof Error ? err.message : String(err),
           })
         } finally {
-          pollingInFlight = false
+          if (pollController === controller) pollController = null
         }
       }
 
       const startFallbackPolling = () => {
-        if (!active || pollTimer) return
-        void pollOnce()
+        if (!active || state.connection === 'live' || pollTimer !== null) return
         pollTimer = setInterval(() => {
           void pollOnce()
         }, 3000)
+        void pollOnce()
       }
 
       const stopFallbackPolling = () => {
-        if (pollTimer) {
+        epoch += 1
+        const controller = pollController
+        pollController = null
+        controller?.abort()
+        if (pollTimer !== null) {
           clearInterval(pollTimer)
           pollTimer = null
         }
@@ -433,10 +439,11 @@ window.__ModuleLoader__.load({
             if (!active || eventSource !== es) return
             try {
               const payload = JSON.parse(evt.data || '{}')
+              const runs = Array.isArray(payload.runs) ? payload.runs : []
               reconnectAttempt = 0
-              stopFallbackPolling()
+              if (state.connection !== 'live') stopFallbackPolling()
               updateState({
-                runs: Array.isArray(payload.runs) ? payload.runs : [],
+                runs,
                 connection: 'live',
                 lastError: null,
                 lastSyncAt: Date.now(),
@@ -468,8 +475,12 @@ window.__ModuleLoader__.load({
 
       const stop = () => {
         active = false
+        stopFallbackPolling()
         closeSse()
-        clearTimers()
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer)
+          reconnectTimer = null
+        }
         if (state.connection !== 'idle') {
           state = { ...state, connection: 'idle' }
         }
@@ -483,8 +494,7 @@ window.__ModuleLoader__.load({
             start()
           }
           return () => {
-            listeners.delete(fn)
-            if (listeners.size === 0) {
+            if (listeners.delete(fn) && listeners.size === 0) {
               stop()
             }
           }
@@ -508,6 +518,44 @@ window.__ModuleLoader__.load({
 
     const runsStore = createRunsStore()
 
+    function createInlineVisibilityStore() {
+      const counts = new Map()
+      const listeners = new Set()
+      const emit = () => {
+        for (const fn of [...listeners]) {
+          try {
+            fn()
+          } catch {
+            // 隔离单个视图订阅者异常
+          }
+        }
+      }
+      return {
+        setVisible(runId, visible) {
+          if (!runId) return
+          const prev = counts.get(runId) || 0
+          const next = visible ? prev + 1 : Math.max(0, prev - 1)
+          if (next === prev) return
+          if (next === 0) counts.delete(runId)
+          else counts.set(runId, next)
+          emit()
+        },
+        isVisible(runId) {
+          return (counts.get(runId) || 0) > 0
+        },
+        subscribe(fn) {
+          listeners.add(fn)
+          return () => listeners.delete(fn)
+        },
+        reset() {
+          counts.clear()
+          listeners.clear()
+        },
+      }
+    }
+
+    const inlineVisibilityStore = createInlineVisibilityStore()
+
     function useRunsSnapshot() {
       const [snapshot, setSnapshot] = useState(() => runsStore.getSnapshot())
       useEffect(() => {
@@ -515,6 +563,144 @@ window.__ModuleLoader__.load({
         return runsStore.subscribe((next) => setSnapshot(next))
       }, [])
       return snapshot
+    }
+
+    function useLiveNowMs(active) {
+      const [nowMs, setNowMs] = useState(() => Date.now())
+      useEffect(() => {
+        if (!active) return undefined
+        setNowMs(Date.now())
+        const iv = setInterval(() => {
+          setNowMs(Date.now())
+        }, 1000)
+        return () => clearInterval(iv)
+      }, [active])
+      return nowMs
+    }
+
+    const CONVERSATION_TOOL_KEYS = [
+      'codex_subcontract',
+      'codex_subcontract_resume',
+      'codex_subcontract_review',
+      'subagent_codex_subcon',
+    ]
+
+    function parseToolBlockArgs(block) {
+      if (!block || typeof block !== 'object') return {}
+      const raw = 'kind' in block
+        ? (block.call && typeof block.call.argsRaw === 'string' ? block.call.argsRaw : '')
+        : (typeof block.argsRaw === 'string' ? block.argsRaw : '')
+      if (!raw) return {}
+      try {
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+      } catch {
+        const out = {}
+        for (const field of ['description', 'task', 'feedback', 'focus', 'prompt']) {
+          const match = raw.match(new RegExp(`"${field}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`))
+          if (match && match[1]) {
+            try {
+              out[field] = JSON.parse(`"${match[1]}"`)
+            } catch {
+              out[field] = match[1]
+            }
+          }
+        }
+        return out
+      }
+      return {}
+    }
+
+    function extractToolTaskSummary(toolName, argsObj) {
+      if (!argsObj || typeof argsObj !== 'object') return ''
+      for (const key of ['description', 'task', 'feedback', 'focus', 'prompt']) {
+        const val = argsObj[key]
+        if (typeof val === 'string' && val.trim()) {
+          const line = val.trim().split(/\r?\n/)[0].trim()
+          return line.length > 120 ? `${line.slice(0, 119)}…` : line
+        }
+      }
+      if (toolName === 'codex_subcontract_review') return '代码审查'
+      return ''
+    }
+
+    function extractBlockResultText(block) {
+      if (!block || typeof block !== 'object' || !('kind' in block)) return null
+      const parts = []
+      if (Array.isArray(block.content)) {
+        for (const item of block.content) {
+          if (!item) continue
+          parts.push(item.type === 'text' && typeof item.text === 'string' ? item.text : JSON.stringify(item, null, 2))
+        }
+      }
+      if (parts.length === 0 && block.error) {
+        parts.push(`${block.error.name || 'Error'}: ${block.error.code || ''}`.trim())
+      }
+      return parts.join('\n').trim() || null
+    }
+
+    function expectedChannelAndOperation(toolName) {
+      if (toolName === 'subagent_codex_subcon') {
+        return { channel: 'subagent', operation: 'subcontract' }
+      }
+      if (toolName === 'codex_subcontract_resume') {
+        return { channel: 'tool', operation: 'resume' }
+      }
+      if (toolName === 'codex_subcontract_review') {
+        return { channel: 'tool', operation: 'review' }
+      }
+      return { channel: 'tool', operation: 'subcontract' }
+    }
+
+    function matchRunForToolCall(runs, params) {
+      if (!Array.isArray(runs) || runs.length === 0) return null
+      const callId = params && typeof params.callId === 'string' ? params.callId : ''
+      const toolName = params && typeof params.toolName === 'string' ? params.toolName : ''
+      const sessionId = params && typeof params.sessionId === 'string' ? params.sessionId : ''
+      const phase = params && params.phase ? params.phase : 'start'
+      const argsObj = (params && params.argsObj) || {}
+
+      // 1) 精确 callId 命中（并发多调用 1 对 1 隔离）
+      if (callId) {
+        const byCallId = runs.find((run) => run && run.callId === callId)
+        if (byCallId) return byCallId
+      }
+
+      const { channel, operation } = expectedChannelAndOperation(toolName)
+      const candidates = runs.filter((run) => {
+        if (!run || run.channel !== channel || run.operation !== operation) return false
+        if (callId && run.callId && run.callId !== callId) return false
+        if (sessionId && run.dshSessionId && run.dshSessionId !== sessionId) return false
+        return true
+      })
+      if (candidates.length === 0) return null
+
+      const taskCandidates = [argsObj.description, argsObj.task, argsObj.feedback, argsObj.prompt, argsObj.focus]
+        .filter((v) => typeof v === 'string' && v.trim())
+        .map((v) => v.trim())
+
+      const matchesTask = (run) => {
+        if (taskCandidates.length === 0 || typeof run.taskPreview !== 'string') return false
+        const preview = run.taskPreview.trim()
+        return taskCandidates.some((cand) => {
+          const head = cand.slice(0, 60)
+          return preview === cand || preview.startsWith(head) || cand.startsWith(preview.slice(0, 60))
+        })
+      }
+
+      // 优先命中运行中且任务文本相符的记录
+      const runningByTask = candidates.find((run) => run.status === 'running' && matchesTask(run))
+      if (runningByTask) return runningByTask
+
+      if (phase === 'start' || channel === 'subagent') {
+        const anyRunning = candidates.find((run) => run.status === 'running')
+        if (anyRunning && (phase === 'start' || taskCandidates.length === 0)) return anyRunning
+      }
+
+      const finishedByTask = candidates.find((run) => matchesTask(run))
+      if (finishedByTask) return finishedByTask
+
+      return null
     }
 
     function statusBadge(status) {
@@ -1518,6 +1704,329 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function renderConversationCard(props) {
+      const item = props.item
+      const nowMs = props.nowMs
+      const isCancelling = Boolean(props.isCancelling)
+      const onCancel = props.onCancel
+      const extraAction = props.extraAction
+      const key = props.key
+      const isRunning = item.status === 'running'
+      const elapsedSec = computeLiveElapsedSec(item, nowMs)
+      const steps = deriveRunSteps(item)
+      const liveStatusText = formatLiveStatusText(item, elapsedSec)
+
+      return h(
+        'div',
+        { ...(key !== undefined ? { key } : {}), className: 'dsub-chat-dock-item' },
+        renderStepsChecklist(steps),
+        h(
+          'div',
+          { className: 'dsub-live-status', 'data-testid': 'dsh-subcon-live-status' },
+          h(
+            'div',
+            {
+              className: 'dsub-live-status-main',
+              title: isRunning && item.activeCommand ? `$ ${item.activeCommand}` : undefined,
+            },
+            isRunning
+              ? renderFourDotsIndicator()
+              : renderStepIcon(item.status === 'completed' ? 'completed' : item.status === 'cancelled' ? 'cancelled' : 'failed'),
+            h('span', { className: 'dsub-live-status-text' }, liveStatusText),
+          ),
+          h(
+            'div',
+            { className: 'dsub-actions' },
+            extraAction || null,
+            isRunning && item.canCancel !== false && onCancel
+              ? h(
+                  'button',
+                  {
+                    className: 'dsub-btn dsub-btn-danger dsub-btn-sm',
+                    type: 'button',
+                    disabled: isCancelling,
+                    onClick: () => void onCancel(item.runId),
+                  },
+                  isCancelling ? '中止中…' : '中止任务',
+                )
+              : null,
+          ),
+        ),
+      )
+    }
+
+    function SubconToolCallView(props) {
+      ensureStyles()
+      const callId = props && props.callId
+      const toolName = (props && props.toolName) || 'codex_subcontract'
+      const phase = (props && props.phase) || 'start'
+      const block = props && props.block
+      const sessionId = props && props.sessionId
+      const runsSnapshot = useRunsSnapshot()
+      const [expanded, setExpanded] = useState(false)
+      const [cancelling, setCancelling] = useState(false)
+      const rootRef = useRef(null)
+      const mountedRef = useRef(true)
+      const startTimeRef = useRef(Date.now())
+
+      useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          mountedRef.current = false
+        }
+      }, [])
+
+      const argsObj = useMemo(() => parseToolBlockArgs(block), [block])
+      const taskSummary = useMemo(() => extractToolTaskSummary(toolName, argsObj), [toolName, argsObj])
+      const matchedRun = useMemo(
+        () => matchRunForToolCall(runsSnapshot.runs, { callId, toolName, sessionId, phase, argsObj }),
+        [runsSnapshot.runs, callId, toolName, sessionId, phase, argsObj],
+      )
+
+      const isSubagentLive = toolName === 'subagent_codex_subcon' && matchedRun && matchedRun.status === 'running'
+      const isLiveActive = phase === 'start' || Boolean(isSubagentLive)
+      const liveRunId = isLiveActive && matchedRun ? matchedRun.runId : null
+      const nowMs = useLiveNowMs(isLiveActive || phase === 'preparing')
+
+      useEffect(() => {
+        if (!liveRunId) return undefined
+        const el = rootRef.current
+        let currentlyVisible = false
+        const report = (next) => {
+          if (next === currentlyVisible) return
+          currentlyVisible = next
+          inlineVisibilityStore.setVisible(liveRunId, next)
+        }
+        const measure = () => {
+          if (!el || typeof el.getBoundingClientRect !== 'function') {
+            report(true)
+            return
+          }
+          const rect = el.getBoundingClientRect()
+          const hidden = Boolean(el.closest && el.closest('[hidden]'))
+          report(!hidden && rect.width > 0 && rect.height > 0)
+        }
+        measure()
+        let ro = null
+        if (el && typeof ResizeObserver === 'function') {
+          ro = new ResizeObserver(measure)
+          ro.observe(el)
+        }
+        return () => {
+          if (ro) {
+            try {
+              ro.disconnect()
+            } catch {
+              // 忽略断连异常
+            }
+          }
+          report(false)
+        }
+      }, [liveRunId])
+
+      const handleCancel = useCallback(async (runId) => {
+        if (!runId) return
+        setCancelling(true)
+        try {
+          const data = await apiRequest('/cancel', { method: 'POST', body: { runId } })
+          if (mountedRef.current && Array.isArray(data.runs)) {
+            runsStore.setRuns(data.runs)
+          }
+        } catch {
+          // 忽略面板内联中止异常，避免破坏对话渲染
+        } finally {
+          if (mountedRef.current) setCancelling(false)
+        }
+      }, [])
+
+      if (phase === 'preparing') {
+        const prepElapsed = Math.max(0, (nowMs - startTimeRef.current) / 1000)
+        const prepSteps = [{ text: taskSummary || '准备 Codex 外包任务…', status: 'in_progress' }]
+        return h(
+          'div',
+          {
+            ref: rootRef,
+            className: 'dsub-chat-progress',
+            'data-testid': 'dsh-subcon-chat-toolview',
+            'data-phase': 'preparing',
+          },
+          renderStepsChecklist(prepSteps),
+          h(
+            'div',
+            { className: 'dsub-live-status', 'data-testid': 'dsh-subcon-live-status' },
+            h(
+              'div',
+              { className: 'dsub-live-status-main' },
+              renderFourDotsIndicator(),
+              h('span', { className: 'dsub-live-status-text' }, `正在准备 Codex ${formatChineseDuration(prepElapsed)}`),
+            ),
+          ),
+        )
+      }
+
+      // 实时运行态（普通外包工具 start 阶段，或原生子代理后台运行中）
+      if (isLiveActive) {
+        const effectiveRun = matchedRun || {
+          runId: callId || 'pending',
+          status: 'running',
+          stage: 'starting',
+          startedAt: new Date(startTimeRef.current).toISOString(),
+          phaseText: taskSummary ? `启动任务：${taskSummary}` : '已启动 Codex，等待首条响应…',
+          canCancel: false,
+          recentActivities: [],
+        }
+        return h(
+          'div',
+          {
+            ref: rootRef,
+            className: 'dsub-chat-progress',
+            'data-testid': 'dsh-subcon-chat-toolview',
+            'data-phase': 'running',
+          },
+          renderConversationCard({
+            item: effectiveRun,
+            nowMs,
+            isCancelling: cancelling,
+            onCancel: matchedRun ? handleCancel : null,
+          }),
+        )
+      }
+
+      // 已落定态（result 阶段）：优先展示已完成步骤清单，历史会话回退为干净摘要卡
+      const outputText = extractBlockResultText(block)
+      const isStopped = Boolean(block && block.error && block.error.code === 'interrupted')
+      const isError = Boolean(block && block.isError && !isStopped)
+      const settledStatus = matchedRun
+        ? matchedRun.status
+        : isStopped
+          ? 'cancelled'
+          : isError
+            ? 'failed'
+            : 'completed'
+      const parsedElapsedMatch = outputText ? outputText.match(/\belapsed=(\d+(?:\.\d+)?)s\b/) : null
+      const parsedElapsedSec = parsedElapsedMatch ? Number(parsedElapsedMatch[1]) : undefined
+      const settledRun = matchedRun || {
+        runId: callId || 'settled',
+        status: settledStatus,
+        stage: 'finishing',
+        ...(Number.isFinite(parsedElapsedSec) ? { elapsedSec: parsedElapsedSec } : {}),
+        steps: [
+          {
+            text: taskSummary || (toolName === 'codex_subcontract_review' ? 'Codex 代码审查' : 'Codex 外包任务'),
+            status: settledStatus === 'completed' ? 'completed' : settledStatus === 'cancelled' ? 'cancelled' : 'failed',
+          },
+        ],
+      }
+      const toggleBtn = outputText || (matchedRun && (matchedRun.outputPreview || matchedRun.hint))
+        ? h(
+            'button',
+            {
+              className: 'dsub-chat-result-toggle',
+              type: 'button',
+              onClick: () => setExpanded((v) => !v),
+            },
+            expanded ? '收起详情' : '查看详情',
+          )
+        : null
+
+      return h(
+        'div',
+        {
+          ref: rootRef,
+          className: 'dsub-chat-progress',
+          'data-testid': 'dsh-subcon-chat-toolview',
+          'data-phase': 'result',
+        },
+        renderConversationCard({
+          item: settledRun,
+          nowMs,
+          extraAction: toggleBtn,
+        }),
+        expanded
+          ? h(
+              'div',
+              { className: 'dsub-chat-output-wrap' },
+              matchedRun && matchedRun.hint
+                ? h('div', { className: 'dsub-notice dsub-notice-err' }, matchedRun.hint)
+                : null,
+              outputText || (matchedRun && matchedRun.outputPreview)
+                ? h('pre', { className: 'dsub-pre' }, outputText || matchedRun.outputPreview)
+                : null,
+            )
+          : null,
+      )
+    }
+
+    function SubconConversationDock(props) {
+      ensureStyles()
+      const sessionId = props && props.sessionId
+      const runsSnapshot = useRunsSnapshot()
+      const [, setVisTick] = useState(0)
+      const [cancellingIds, setCancellingIds] = useState({})
+      const mountedRef = useRef(true)
+
+      useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          mountedRef.current = false
+        }
+      }, [])
+
+      useEffect(
+        () => inlineVisibilityStore.subscribe(() => setVisTick((n) => n + 1)),
+        [],
+      )
+
+      const dockRuns = runsSnapshot.runs.filter((run) => {
+        if (!run || run.status !== 'running') return false
+        if (sessionId && run.dshSessionId && run.dshSessionId !== sessionId) return false
+        if (inlineVisibilityStore.isVisible(run.runId)) return false
+        return true
+      })
+
+      const nowMs = useLiveNowMs(dockRuns.length > 0)
+
+      const handleCancel = useCallback(async (runId) => {
+        setCancellingIds((prev) => ({ ...prev, [runId]: true }))
+        try {
+          const data = await apiRequest('/cancel', { method: 'POST', body: { runId } })
+          if (mountedRef.current && Array.isArray(data.runs)) {
+            runsStore.setRuns(data.runs)
+          }
+        } catch {
+          // 忽略 dock 中止异常
+        } finally {
+          if (mountedRef.current) {
+            setCancellingIds((prev) => {
+              const next = { ...prev }
+              delete next[runId]
+              return next
+            })
+          }
+        }
+      }, [])
+
+      if (dockRuns.length === 0) return null
+
+      return h(
+        'section',
+        {
+          className: 'dsub-chat-dock',
+          'data-testid': 'dsh-subcon-conversation-dock',
+          'aria-label': 'Codex 外包实时进度',
+        },
+        ...dockRuns.map((item) =>
+          renderConversationCard({
+            key: item.runId,
+            item,
+            nowMs,
+            isCancelling: Boolean(cancellingIds[item.runId]),
+            onCancel: handleCancel,
+          }),
+        ),
+      )
+    }
+
     function SubconSidebarIcon(props) {
       ensureStyles()
       const size = (props && props.size) || 16
@@ -1627,9 +2136,37 @@ window.__ModuleLoader__.load({
         ),
       )
 
+      // 5) 对话内联工具卡片（在消息流中直接展示步骤清单与 4 点实时状态）
+      for (const toolKey of CONVERSATION_TOOL_KEYS) {
+        register('tool.call.toolview', () =>
+          slots.register(
+            {
+              name: 'tool.call.toolview',
+              key: toolKey,
+              inject: (sessionId) => ({ sessionId }),
+            },
+            SubconToolCallView,
+          ),
+        )
+      }
+
+      // 6) 对话输入框上方保底进度 Dock（当工具行被折叠或后台子代理运行时自动展示，且与内联卡片自动去重）
+      register('conversation.input.dock', () =>
+        slots.register(
+          {
+            name: 'conversation.input.dock',
+            id: `${PLUGIN_ID}-live`,
+            order: 5,
+            inject: (sessionId) => ({ sessionId }),
+          },
+          SubconConversationDock,
+        ),
+      )
+
       if (typeof ctx.effect === 'function') {
         ctx.effect(() => () => {
           runsStore.reset()
+          inlineVisibilityStore.reset()
           for (const d of disposers.reverse()) {
             if (typeof d === 'function') d()
             else if (d && typeof d.dispose === 'function') d.dispose()
@@ -1644,11 +2181,15 @@ window.__ModuleLoader__.load({
     exports.SubconPanel = SubconPanel
     exports.SubconMainPage = SubconMainPage
     exports.SubconSidebarIcon = SubconSidebarIcon
+    exports.SubconToolCallView = SubconToolCallView
+    exports.SubconConversationDock = SubconConversationDock
     exports.createRunsStore = createRunsStore
     exports.deriveRunSteps = deriveRunSteps
     exports.formatChineseDuration = formatChineseDuration
     exports.formatLiveStatusText = formatLiveStatusText
+    exports.matchRunForToolCall = matchRunForToolCall
     exports.__runsStore = runsStore
+    exports.__inlineVisibilityStore = inlineVisibilityStore
     return module.exports
   },
 })

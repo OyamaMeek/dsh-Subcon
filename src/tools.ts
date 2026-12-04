@@ -8,7 +8,7 @@ import {
   startReviewExecution,
   startSubcontractExecution,
 } from './runner.ts'
-import type { SubconRuntimeState } from './runtime-state.ts'
+import { extractDshSessionId, type SubconRuntimeState } from './runtime-state.ts'
 import { disposeCordisHandle } from './subagent-provider.ts'
 import type {
   CodexHealthResult,
@@ -417,6 +417,8 @@ export function createSubconTools(
           onProgress: (update) => { if (runId) runtimeState.updateRunProgress(runId, update) },
         }, cfg)
         runId = runtimeState.beginRun({
+          callId: typeof exec?.callId === 'string' ? exec.callId : undefined,
+          dshSessionId: extractDshSessionId(exec?.agent) ?? (typeof exec?.sessionId === 'string' ? exec.sessionId : undefined),
           channel: 'tool',
           operation: 'subcontract',
           taskPreview: args.task,
@@ -538,6 +540,8 @@ export function createSubconTools(
           onProgress: (update) => { if (runId) runtimeState.updateRunProgress(runId, update) },
         }, cfg)
         runId = runtimeState.beginRun({
+          callId: typeof exec?.callId === 'string' ? exec.callId : undefined,
+          dshSessionId: extractDshSessionId(exec?.agent) ?? (typeof exec?.sessionId === 'string' ? exec.sessionId : undefined),
           channel: 'tool',
           operation: 'resume',
           taskPreview: args.feedback,
@@ -647,6 +651,8 @@ export function createSubconTools(
           onProgress: (update) => { if (runId) runtimeState.updateRunProgress(runId, update) },
         }, cfg)
         runId = runtimeState.beginRun({
+          callId: typeof exec?.callId === 'string' ? exec.callId : undefined,
+          dshSessionId: extractDshSessionId(exec?.agent) ?? (typeof exec?.sessionId === 'string' ? exec.sessionId : undefined),
           channel: 'tool',
           operation: 'review',
           taskPreview: `review(${args.mode ?? 'uncommitted'}${args.focus ? `: ${args.focus}` : ''})`,

@@ -67,3 +67,36 @@
   - `node --check src/client.js` 与 `git diff --check`：通过。
 - **涉及文件**：`src/types.ts`、`src/jsonl.ts`、`src/runtime-state.ts`、`src/client.js`、`test/runner.test.ts`、`test/web-ui.test.ts`、`memory/progress.md`、`docs/CHANGELOG.md`
 - **提交信息**：`5205fa1` feat(ui): render checklist steps and 4-dot live progress status
+
+## 2026-12-04 20:43 (+08:00)
+
+- **用户需求**：把任务尽可能拆分开交给 Codex 执行。
+- **实际改动**（按包拆分，全部经 `codex_subcontract` / `codex_subcontract_review` 完成，Lead 逐项复核）：
+  1. `src/neutralize.ts` + `test/neutralize.test.ts`：`findFramingMarkers` 保持公开可变返回类型 `FramingHit[]`，实现改为返回 `[...neutralizeText(text).hits]` 浅拷贝，消除 TS4104 且不收窄公开 API；测试改为从包入口 `src/index.ts` 导入，覆盖可赋值性与原地 `sort()` 不污染后续结果。
+  2. `package.json` + `tsconfig.json` + `package-lock.json`：新增 `typescript` `^5.9.3`、`@types/node` `^22.19.0` 开发依赖与 `typecheck`（`tsc --noEmit`）脚本，`tsconfig` 增加 `types: ["node"]`；此前 `npm run build` 因缺 `typescript` 不可用。
+  3. `README.md`：「快速验证」补 `npm install` 与 `npm run typecheck`；新增「实时进度与界面」小节（共享 SSE 连接、断线降级轮询与重连、侧边栏运行角标、步骤清单卡片、4 点动画与中文耗时、全通道中止）；目录结构补齐 `runtime-state.ts`、`web-api.ts`、`schema-validator.ts`、`client.js` 与 `assets/icon.svg`。
+  4. `src/client.js`：`createRunsStore` 引入连接代次 epoch —— SSE 重连快照到达后，在途 `/status` 响应被丢弃、轮询定时器被清除；`apiRequest` 支持 `AbortSignal`，代次失效或退订时取消在途请求，`AbortError` 不写入 `lastError`，修复「已完成任务被迟到的轮询响应改回运行中」的竞态。
+  5. `test/web-ui.test.ts`：VM 沙箱注入 `AbortController`；新增/改造用例用可观测假定时器断言重连与退订后轮询句柄归零，并验证重连时在途请求 `signal.aborted === true` 且无 `lastError`。
+- **验证**：
+  - `npm run typecheck`：退出码 0（TypeScript 5.9.3）。
+  - `npm test`：50/50 通过（原 47 项 + 公开契约回归 + SSE 竞态/取消 3 项）。
+  - `node --check src/client.js`：通过。
+  - 反证：移除 `clearInterval(pollTimer)` 或 `controller?.abort()` 时新增用例失败，确认覆盖真实回归。
+  - 两轮独立只读 `codex_subcontract_review`（`01a24107-8f70-79b0-9865-11e678ad6d3e`、`01a2410e-3fbf-7873-ac2c-cf9bc18d1585`）提出的 5 项 P2/P3 已全部修复。
+- **涉及文件**：`src/neutralize.ts`、`src/client.js`、`test/neutralize.test.ts`、`test/web-ui.test.ts`、`package.json`、`package-lock.json`、`tsconfig.json`、`README.md`、`memory/progress.md`、`memory/verify.md`、`memory/gotchas.md`、`docs/CHANGELOG.md`
+- **提交信息**：待提交（用户未要求提交）。
+
+## 2026-12-04 21:30 (+08:00)
+
+- **用户需求**：将 Codex 步骤清单与 4 点实时进度状态直接显示在 DeepSeek Harness 对话中。
+- **实际改动**：
+  - 后端调用/会话关联（`src/types.ts`、`src/runtime-state.ts`、`src/tools.ts`、`src/subagent-provider.ts`）：在 `TrackedRunRecord` 记录 `callId` 与 `dshSessionId`（新增 `extractDshSessionId` 从 `exec.agent` / `request.parent` 提取），实现同会话内并发多外包任务的 1:1 精确匹配与跨会话隔离。
+  - 客户端对话插槽接入（`package.json`、`src/client.js`）：`dsh.client.inject` 补充 `@deepseek-ai/dsh-client-ui-conversation` 与 `@deepseek-ai/dsh-client-ui-tool`；注册 `tool.call.toolview`（覆盖 `codex_subcontract`、`codex_subcontract_resume`、`codex_subcontract_review`、`subagent_codex_subcon`）在对话消息流中直接内联渲染圆角步骤清单卡片、4 点珊瑚橙实时状态栏（`正在运行 命令 X分钟 Y秒`）与「中止任务」按钮，兼容 `preparing`/`start`/`result`、后台子代理运行态与历史会话重载；同时注册 `conversation.input.dock` 作为输入框上方保底进度 Dock，通过 `inlineVisibilityStore` + `ResizeObserver` 与内联视图联动去重，确保工具行被过程折叠时仍在对话中可见、展开时绝不重复。
+  - 测试补齐（`test/web-ui.test.ts`）：验证 `callId`/`dshSessionId` 端到端采集、全部对话插槽注册与释放、`SubconToolCallView` 各阶段渲染与并发隔离、`SubconConversationDock` 折叠保底与去重，以及历史重载耗时解析。
+- **验证**：
+  - `npm run typecheck`：退出码 0。
+  - `npm test`：51/51 通过（含真实本地 HTTP SSE 测试）。
+  - `node --check src/client.js` 与 `git diff --check`：通过。
+  - 已通过 `dsh plugin --profile desktop add link:/Volumes/SamsungSSD990PRO/GitHub/dsh-Subcon` 刷新本机 DeepSeek Harness 插件挂载。
+- **涉及文件**：`package.json`、`src/types.ts`、`src/runtime-state.ts`、`src/tools.ts`、`src/subagent-provider.ts`、`src/client.js`、`test/web-ui.test.ts`、`memory/progress.md`、`docs/CHANGELOG.md`
+- **提交信息**：待提交

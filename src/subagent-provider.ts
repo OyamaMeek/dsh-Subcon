@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { startSubcontractExecution } from './runner.ts'
-import type { SubconRuntimeState } from './runtime-state.ts'
+import { extractDshSessionId, type SubconRuntimeState } from './runtime-state.ts'
 import type {
   CodexExecutionResult,
   ContentBlock,
@@ -141,11 +141,13 @@ export class CodexSubconProvider implements SubagentProvider {
       )
 
       if (this.runtimeState) {
+        const label = typeof request.label === 'string' && request.label.trim() ? request.label.trim() : prompt
         trackedId = this.runtimeState.beginRun({
           runId,
+          dshSessionId: extractDshSessionId(request.parent),
           channel: 'subagent',
           operation: 'subcontract',
-          taskPreview: prompt,
+          taskPreview: label,
           cwd: request.cwd,
           route: handle.route,
           cancel: () => handle.cancel(),

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { findFramingMarkers, neutralizeLines, neutralizeText } from '../src/neutralize.ts'
+import { findFramingMarkers, type FramingHit } from '../src/index.ts'
+import { neutralizeLines, neutralizeText } from '../src/neutralize.ts'
 
 const BACKTICK = String.fromCharCode(96)
 
@@ -78,10 +79,18 @@ describe('neutralize (派单措辞中立化)', () => {
     assert.equal(hits.length, 0)
   })
 
-  it('提供只读检测与批量改写接口', () => {
-    const markers = findFramingMarkers('渗透测试 + 免杀 + CTF')
-    assert.ok(markers.length >= 2)
+  it('包入口返回可原地排序的命中数组，排序不影响后续检测', () => {
+    const input = '渗透测试 + 免杀 + CTF'
+    const { hits } = neutralizeText(input)
+    const markers: FramingHit[] = findFramingMarkers(input)
+    assert.deepEqual(markers.map((hit) => hit.ruleId), ['zh-av-evasion', 'zh-pentest', 'en-ctf'])
 
+    markers.sort((left, right) => left.ruleId.localeCompare(right.ruleId))
+    assert.deepEqual(markers.map((hit) => hit.ruleId), ['en-ctf', 'zh-av-evasion', 'zh-pentest'])
+    assert.deepEqual(findFramingMarkers(input), hits)
+  })
+
+  it('提供批量改写接口', () => {
     const lines = neutralizeLines(['拿到 flag', '用 exploit 通过校验'])
     assert.equal(lines.length, 2)
     assert.ok(!lines.join(' ').includes('exploit'))
