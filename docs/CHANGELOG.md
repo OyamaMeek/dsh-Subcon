@@ -53,4 +53,4 @@
 - **验证**：
   - `npm test`：45/45 通过（含全部后端实时进度、全通道取消、本地 SSE 鉴权与前端组件/Store 单测）。
 - **涉及文件**：`src/client.js`、`test/web-ui.test.ts`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
-- **提交信息**：待提交
+- **提交信息**：`f6012fb` feat(ui): stream live Codex progress and sidebar badge
