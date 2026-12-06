@@ -113,7 +113,7 @@
   - 文件系统核验：`~/.dsh/profiles/desktop/node_modules/dsh-subcon` 为内置盘真实目录（非软链），`package.json` 与 `pnpm-lock.yaml` 中对 `SamsungSSD990PRO` 引用数为 `0`。
   - DeepSeek Harness `app.asar` 真实运行时验证：`skippedBundles: []`、`linkedRoots: []`、`fiberState: 2`（ACTIVE）、7 个 `/dsh-subcon/*` 路由全部注册、`ClientModuleRegistry` 指向内置盘 `src/client.js`、`SCHEMAS_DIR` 存在。
 - **涉及文件**：`tsconfig.build.json`、`package.json`、`memory/gotchas.md`、`memory/progress.md`、`docs/CHANGELOG.md`
-- **提交信息**：待提交
+- **提交信息**：`3466d60` feat(subcon): add AGY failover, model discovery, and npm/release publishing
 
 ## 2026-12-05 17:27 (+08:00)
 
@@ -127,7 +127,7 @@
   - `npm run typecheck && npm run build && npm test && node --check src/client.js`：通过（51/51 单测通过）。
   - `node src/cli.ts dry-run "测试默认配置"`：核验 `sandbox: "danger-full-access"`、`isolated: true`、`ephemeral: false`、`structuredOutput: false`、`web_search="live"` 与 `--dangerously-bypass-approvals-and-sandbox`。
 - **涉及文件**：`src/config.ts`、`src/types.ts`、`src/client.js`、`src/system-prompt.ts`、`src/tools.ts`、`README.md`、`test/config-routing.test.ts`、`test/runner.test.ts`、`test/web-ui.test.ts`、`memory/progress.md`、`docs/CHANGELOG.md`
-- **提交信息**：待提交
+- **提交信息**：`3466d60` feat(subcon): add AGY failover, model discovery, and npm/release publishing
 
 ## 2026-12-05 17:52 (+08:00)
 
@@ -142,7 +142,7 @@
   - 单元测试：全部 51 项通过（`test/*.test.ts` 其余套件 38/38 + `test/web-ui.test.ts` 13/13 含真实本地 HTTP SSE 测试）。
   - 安装核验：确认 `~/.dsh/profiles/desktop/node_modules/dsh-subcon` 为非软链实体目录，解压后的 `dist/system-prompt.js`、`dist/tools.js`、`dist/config.js` 已包含默认主动派单规则、`默认优先外包入口` 与 `danger-full-access` / `defaultEphemeral: false` 默认值。
 - **涉及文件**：`src/system-prompt.ts`、`src/tools.ts`、`test/plugin.test.ts`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
-- **提交信息**：待提交
+- **提交信息**：`3466d60` feat(subcon): add AGY failover, model discovery, and npm/release publishing
 
 ## 2026-12-05 18:30 (+08:00)
 
@@ -159,7 +159,7 @@
   - `node src/cli.ts dry-run --provider agy "检查订单接口幂等性"`：零配额预览生成的 `agy` 命令行与包装文本符合预期。
   - 注：本次 Wave 1 派发给 Codex 后其在写完 7 个核心文件收尾阶段触发 `quota_exhausted`，已按规范由 Antigravity 直接接管完成审查、Bug 修复（恢复命令文本脱敏预览、补齐 `unref` 与并发取消收口、修复失效 `sessionProviders` 亲和校验）、Wave 2 集成与全量验证。
 - **涉及文件**：`src/types.ts`、`src/config.ts`、`src/codex-cli.ts`、`src/agy-cli.ts`、`src/jsonl.ts`、`src/balancer.ts`、`src/runner.ts`、`src/runtime-state.ts`、`src/tools.ts`、`src/subagent-provider.ts`、`src/system-prompt.ts`、`src/web-api.ts`、`src/client.js`、`src/cli.ts`、`src/index.ts`、`test/agy-failover.test.ts`、`test/config-routing.test.ts`、`test/runner.test.ts`、`test/plugin.test.ts`、`test/web-ui.test.ts`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
-- **提交信息**：待提交
+- **提交信息**：`3466d60` feat(subcon): add AGY failover, model discovery, and npm/release publishing
 
 ## 2026-12-06 10:05 (+08:00)
 
@@ -182,7 +182,7 @@
   - `npm test`：83/83 全部通过（10 个测试套件，含真实 mock 子进程、回环 HTTP 分块限流与断连取消、CLI 信号回收与前端控制器单测）。
   - 实机验证 `node src/cli.ts models`：成功拉取到 Codex 8 个模型（`source: "cli"`）与 AGY 20 个模型（`source: "cli"`）。
 - **涉及文件**：`src/models.ts`、`src/types.ts`、`src/runtime-state.ts`、`src/web-api.ts`、`src/tools.ts`、`src/cli.ts`、`src/index.ts`、`src/client.js`、`test/models.test.ts`、`test/plugin.test.ts`、`test/web-ui.test.ts`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
-- **提交信息**：待提交
+- **提交信息**：`3466d60` feat(subcon): add AGY failover, model discovery, and npm/release publishing
 
 ## 2026-12-06 10:28 (+08:00)
 
@@ -199,4 +199,4 @@
   - `npm pack --dry-run --json --ignore-scripts` 产物清单脚本校验通过（66 个文件，156,275 字节，确认包含 `dist/index.js`、`dist/index.d.ts`、`src/client.js`、`cordis.patch.yml`、`assets/icon.svg`、`LICENSE`、`schemas/*.schema.json`）；实测 `npm pack --dry-run` 仅触发一次 `prepare -> build`。
   - Ruby YAML 解析器验证 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 语法通过；`git diff --check` 无空白错误。
 - **涉及文件**：`LICENSE`、`package.json`、`.github/workflows/ci.yml`、`.github/workflows/release.yml`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
-- **提交信息**：待提交
+- **提交信息**：`3466d60` feat(subcon): add AGY failover, model discovery, and npm/release publishing
