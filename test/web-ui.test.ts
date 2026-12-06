@@ -7,7 +7,16 @@ import path from 'node:path'
 import { after, before, describe, it, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import vm from 'node:vm'
-import { apply, CodexSubconProvider, createSubconTools, registerSubconWebApi, SubconRuntimeState, WEB_ROUTE_PREFIX } from '../src/index.ts'
+import {
+  apply,
+  CodexSubconProvider,
+  createSubconTools,
+  registerSubconWebApi,
+  resolveDispatchRoute,
+  resolvePluginConfig,
+  SubconRuntimeState,
+  WEB_ROUTE_PREFIX,
+} from '../src/index.ts'
 import type { CodexExecutionResult, DshContext, DshWebServerRoute, RunProgressUpdate } from '../src/types.ts'
 import type { TrackedRunRecord } from '../src/runtime-state.ts'
 
@@ -153,11 +162,13 @@ describe('runtime state persistence & web API security/lifecycle', () => {
     })
 
     const updated = state.updateOverrides({
-      defaultSandbox: 'danger-full-access',
+      defaultSandbox: 'workspace-write',
+      defaultEphemeral: true,
       seniorEffort: 'ultra',
       model: 'gpt-5.3-codex',
     })
-    assert.equal(updated.config.defaultSandbox, 'danger-full-access')
+    assert.equal(updated.config.defaultSandbox, 'workspace-write')
+    assert.equal(updated.config.defaultEphemeral, true)
     assert.equal(updated.config.providers.openai?.defaultModel, 'gpt-5.3-codex')
     assert.equal(existsSync(settingsPath), true)
     state.beginRun({ channel: 'tool', operation: 'review', taskPreview: '进程内运行记录', cwd: tmpDir })
@@ -167,7 +178,8 @@ describe('runtime state persistence & web API security/lifecycle', () => {
       baseRawConfig: { codexBin: mockBin },
       settingsFilePath: settingsPath,
     })
-    assert.equal(reloaded.getConfig().defaultSandbox, 'danger-full-access')
+    assert.equal(reloaded.getConfig().defaultSandbox, 'workspace-write')
+    assert.equal(reloaded.getConfig().defaultEphemeral, true)
     assert.equal(reloaded.getConfig().providers.openai?.defaultModel, 'gpt-5.3-codex')
     assert.deepEqual(reloaded.listRuns(), [])
 
@@ -183,7 +195,8 @@ describe('runtime state persistence & web API security/lifecycle', () => {
       baseRawConfig: { codexBin: mockBin },
       settingsFilePath: settingsPath,
     })
-    assert.equal(fallback.getConfig().defaultSandbox, 'workspace-write')
+    assert.equal(fallback.getConfig().defaultSandbox, 'danger-full-access')
+    assert.equal(fallback.getConfig().defaultEphemeral, false)
   })
 
   it('registers guarded local HTTP routes for status, hot settings, redacted dry-run, and run cancellation', async () => {
@@ -209,6 +222,8 @@ describe('runtime state persistence & web API security/lifecycle', () => {
       ctx,
       {
         codexBin: mockBin,
+        workMode: 'primary_only',
+        failoverEnabled: false,
         isolatedEnvKeys: ['WEB_SECRET'],
         env: { WEB_SECRET: secretVal },
       },
@@ -220,6 +235,7 @@ describe('runtime state persistence & web API security/lifecycle', () => {
     assert.equal(routes.has(`${WEB_ROUTE_PREFIX}/settings`), true)
     assert.equal(routes.has(`${WEB_ROUTE_PREFIX}/dry-run`), true)
     assert.equal(routes.has(`${WEB_ROUTE_PREFIX}/cancel`), true)
+    assert.equal(routes.has(`${WEB_ROUTE_PREFIX}/failover/reset`), true)
     assert.equal(routes.has(`${WEB_ROUTE_PREFIX}/runs/clear`), true)
 
     // 1. 拒绝非本地 Host 和跨站 Origin
@@ -254,13 +270,23 @@ describe('runtime state persistence & web API security/lifecycle', () => {
     assert.equal(statusPayload.json.ok, true)
     assert.equal(statusPayload.json.health.codexVersion, 'codex-cli 0.173.0-ui-mock')
 
-    // 3. 热更新设置并立即生效
+    // 3. 热更新设置并立即生效（包含负载均衡、故障转移与 AGY 模型）
     const saveRes = createMockResponse()
     await routes.get(`${WEB_ROUTE_PREFIX}/settings`)!.handler(
       createMockRequest({
         method: 'POST',
         contentType: 'application/json',
-        body: { settings: { defaultSandbox: 'read-only', idleTimeoutSec: 320 } },
+        body: {
+          settings: {
+            defaultSandbox: 'read-only',
+            idleTimeoutSec: 320,
+            workMode: 'primary_only',
+            loadBalanceStrategy: 'round_robin',
+            failoverEnabled: true,
+            failoverCooldownSec: 60,
+            agyModel: 'gemini-4-neon-high',
+          },
+        },
       }),
       saveRes.res,
     )
@@ -268,6 +294,23 @@ describe('runtime state persistence & web API security/lifecycle', () => {
     assert.equal(savePayload.status, 200)
     assert.equal(savePayload.json.settings.defaultSandbox, 'read-only')
     assert.equal(savePayload.json.settings.idleTimeoutSec, 320)
+    assert.equal(savePayload.json.settings.loadBalanceStrategy, 'round_robin')
+    assert.equal(savePayload.json.settings.failoverCooldownSec, 60)
+    assert.equal(savePayload.json.settings.agyModel, 'gemini-4-neon-high')
+
+    // 3b. 重置熔断冷却接口
+    const resetFailoverRes = createMockResponse()
+    await routes.get(`${WEB_ROUTE_PREFIX}/failover/reset`)!.handler(
+      createMockRequest({
+        method: 'POST',
+        contentType: 'application/json',
+        body: {},
+      }),
+      resetFailoverRes.res,
+    )
+    const resetFailoverPayload = await resetFailoverRes.wait()
+    assert.equal(resetFailoverPayload.status, 200)
+    assert.equal(resetFailoverPayload.json.ok, true)
 
     // 4. dry-run 预览生效新沙箱且对凭据脱敏
     const dryRes = createMockResponse()
@@ -293,6 +336,8 @@ describe('runtime state persistence & web API security/lifecycle', () => {
     const state = new SubconRuntimeState({
       baseRawConfig: {
         codexBin: mockBin,
+        workMode: 'primary_only',
+        failoverEnabled: false,
         isolatedEnvKeys: ['WEB_TEST_SECRET'],
         env: { MOCK_UI_HOLD: 'yes', MOCK_UI_ECHO: 'ui-fixture-secret', WEB_TEST_SECRET: 'ui-fixture-secret' },
         disposeGraceMs: 100,
@@ -922,7 +967,7 @@ describe('browser client bundle (src/client.js)', () => {
       findNodes(idleIcon, (n) => n.props && n.props['data-testid'] === 'dsh-subcon-running-badge').length,
       0,
     )
-    assert.equal(idleIcon.props.title, 'Codex 外包')
+    assert.equal(idleIcon.props.title, 'Codex / AGY 外包')
 
     // 2) 有运行任务时左侧栏显示数量角标，面板呈现步骤清单卡片与 4 点状态栏
     const nowIso = new Date().toISOString()
@@ -1179,5 +1224,225 @@ describe('browser client bundle (src/client.js)', () => {
 
     visStore.reset()
     store.reset()
+  })
+
+  it('renders ModelSelectorField with fetched dropdown options, custom fallback input, and refresh action', () => {
+    const exported = loadClientBundle()
+
+    assert.equal(
+      exported.formatModelOptionLabel({ id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', contextWindow: 500000 }),
+      'GPT-6.2-Sol (gpt-6.2-sol) · 500k',
+    )
+    assert.equal(
+      exported.formatModelOptionLabel({ id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' }),
+      'Gemini 4 Neon (High) (gemini-4-neon-high)',
+    )
+
+    // 1) 未拉取或拉取失败时：保留自由输入框并展示错误提示
+    let refreshedArgs: [string, boolean] | null = null
+    const emptyTree = exported.ModelSelectorField({
+      providerKey: 'agy',
+      label: '固定 AGY 模型',
+      placeholder: '留空使用 AGY 默认模型',
+      value: '',
+      catalogEntry: { provider: 'agy', ok: false, source: 'none', models: [], error: 'agy 未登录' },
+      loading: false,
+      customMode: false,
+      onRefresh: (key: string, refresh: boolean) => { refreshedArgs = [key, refresh] },
+    })
+    assert.equal(findNodes(emptyTree, (n) => n.props?.['data-testid'] === 'dsub-model-select-agy').length, 0)
+    assert.equal(findNodes(emptyTree, (n) => n.props?.['data-testid'] === 'dsub-model-input-agy').length, 1)
+    assert.match(collectText(emptyTree), /拉取失败/)
+    assert.match(collectText(emptyTree), /agy 未登录/)
+    const refreshBtn = findNodes(emptyTree, (n) => n.props?.['data-testid'] === 'dsub-model-refresh-agy')[0]
+    refreshBtn.props.onClick()
+    assert.deepEqual(refreshedArgs, ['agy', true])
+
+    // 2) 拉取成功后：渲染下拉选择框并隐藏多余自定义输入框，选择模型时回调更新
+    let changedVal: string | null = null
+    let customModeVal: boolean | null = null
+    const catalogTree = exported.ModelSelectorField({
+      providerKey: 'openai',
+      label: '固定主槽模型',
+      defaultOptionLabel: '留空（沿用 Codex 默认模型）',
+      placeholder: '留空使用账号默认模型',
+      value: 'gpt-6.2-sol',
+      catalogEntry: {
+        provider: 'openai',
+        ok: true,
+        source: 'cli',
+        models: [
+          { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', contextWindow: 500000 },
+          { id: 'gpt-6.2-astra', label: 'GPT-6.2-Astra', contextWindow: 272000 },
+        ],
+      },
+      loading: false,
+      customMode: false,
+      onToggleCustomMode: (v: boolean) => { customModeVal = v },
+      onChange: (v: string) => { changedVal = v },
+    })
+    assert.match(collectText(catalogTree), /2 个 · CLI/)
+    const selectNode = findNodes(catalogTree, (n) => n.props?.['data-testid'] === 'dsub-model-select-openai')[0]
+    assert.ok(selectNode)
+    assert.equal(selectNode.props.value, 'gpt-6.2-sol')
+    assert.equal(findNodes(catalogTree, (n) => n.props?.['data-testid'] === 'dsub-model-input-openai').length, 0)
+    const optionValues = findNodes(selectNode, (n) => n.type === 'option').map((n) => n.props.value)
+    assert.deepEqual(optionValues, ['', 'gpt-6.2-sol', 'gpt-6.2-astra', '__dsub_custom_model__'])
+
+    selectNode.props.onChange({ target: { value: 'gpt-6.2-astra' } })
+    assert.equal(changedVal, 'gpt-6.2-astra')
+    assert.equal(customModeVal, false)
+
+    selectNode.props.onChange({ target: { value: '__dsub_custom_model__' } })
+    assert.equal(customModeVal, true)
+
+    // 3) 当前配置值不在拉取列表内时：下拉定位到自定义项并自动展开输入框；编辑或清空时锁定自定义模式不失焦
+    let lockedCustom: boolean | null = null
+    let editedValue: string | null = null
+    const customTree = exported.ModelSelectorField({
+      providerKey: 'openai',
+      label: '固定主槽模型',
+      value: 'my-custom-preview-model',
+      catalogEntry: {
+        provider: 'openai',
+        ok: true,
+        source: 'cli',
+        models: [{ id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol' }],
+      },
+      loading: false,
+      customMode: false,
+      onToggleCustomMode: (v: boolean) => { lockedCustom = v },
+      onChange: (v: string) => { editedValue = v },
+    })
+    const customSelect = findNodes(customTree, (n) => n.props?.['data-testid'] === 'dsub-model-select-openai')[0]
+    const customInput = findNodes(customTree, (n) => n.props?.['data-testid'] === 'dsub-model-input-openai')[0]
+    assert.equal(customSelect.props.value, '__dsub_custom_model__')
+    assert.ok(customInput)
+    assert.equal(customInput.props.value, 'my-custom-preview-model')
+
+    // 清空准备重打时应先锁定 customMode=true，防止输入框被卸载
+    customInput.props.onChange({ target: { value: '' } })
+    assert.equal(lockedCustom, true)
+    assert.equal(editedValue, '')
+
+    // 锁定 customMode 后即使输入与目录项同名，输入框仍保持挂载；主动从下拉选目录项后才退出 customMode
+    const lockedWithCatalogMatch = exported.ModelSelectorField({
+      providerKey: 'openai',
+      label: '固定主槽模型',
+      value: 'gpt-6.2-sol',
+      catalogEntry: {
+        provider: 'openai',
+        ok: true,
+        source: 'cli',
+        models: [{ id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol' }],
+      },
+      loading: false,
+      customMode: true,
+      onToggleCustomMode: (v: boolean) => { lockedCustom = v },
+      onChange: (v: string) => { editedValue = v },
+    })
+    assert.equal(findNodes(lockedWithCatalogMatch, (n) => n.props?.['data-testid'] === 'dsub-model-input-openai').length, 1)
+    assert.equal(
+      findNodes(lockedWithCatalogMatch, (n) => n.props?.['data-testid'] === 'dsub-model-select-openai')[0].props.value,
+      '__dsub_custom_model__',
+    )
+    findNodes(lockedWithCatalogMatch, (n) => n.props?.['data-testid'] === 'dsub-model-select-openai')[0]
+      .props.onChange({ target: { value: 'gpt-6.2-sol' } })
+    assert.equal(lockedCustom, false)
+    assert.equal(editedValue, 'gpt-6.2-sol')
+  })
+
+  it('deduplicates model patch for AGY primary slot and invalidates stale model responses after settings change or dispose', async () => {
+    const exported = loadClientBundle()
+
+    // 1) 主槽为 AGY 时：保存提交只用 agyModel 并清空冲突的 model，解析路由实际命中最新选择
+    const agyPatch = exported.buildModelSettingsPatch({
+      primaryProvider: 'agy',
+      model: 'stale-primary-model',
+      agyModel: 'gemini-4-neon-high',
+    })
+    assert.deepEqual(JSON.parse(JSON.stringify(agyPatch)), { model: null, agyModel: 'gemini-4-neon-high' })
+    const resolvedWithAgyModel = resolveDispatchRoute(
+      {},
+      resolvePluginConfig({
+        slots: { primary: 'agy' },
+        workMode: 'primary_only',
+        model: agyPatch.model ?? undefined,
+        agyModel: agyPatch.agyModel ?? undefined,
+      }),
+    )
+    assert.equal(resolvedWithAgyModel.providerKey, 'agy')
+    assert.equal(resolvedWithAgyModel.model, 'gemini-4-neon-high')
+
+    const clearedAgyPatch = exported.buildModelSettingsPatch({
+      primaryProvider: 'agy',
+      model: 'stale-primary-model',
+      agyModel: '',
+    })
+    assert.deepEqual(JSON.parse(JSON.stringify(clearedAgyPatch)), { model: null, agyModel: null })
+    const resolvedCleared = resolveDispatchRoute(
+      {},
+      resolvePluginConfig({
+        slots: { primary: 'agy' },
+        workMode: 'primary_only',
+        model: clearedAgyPatch.model ?? undefined,
+        agyModel: clearedAgyPatch.agyModel ?? undefined,
+      }),
+    )
+    assert.equal(resolvedCleared.model, undefined)
+
+    // 2) 保存/重置触发 invalidateAll 后，晚到的旧响应必须被丢弃且对应 AbortSignal 被中止；dispose 也会中止在途请求
+    type PendingReq = {
+      path: string
+      signal?: AbortSignal
+      resolve: (val: unknown) => void
+      reject: (err: unknown) => void
+    }
+    const pending: PendingReq[] = []
+    const controller = exported.createModelCatalogController({
+      request: (reqPath: string, opts?: { signal?: AbortSignal }) =>
+        new Promise((resolve, reject) => {
+          pending.push({ path: reqPath, signal: opts?.signal, resolve, reject })
+        }),
+    })
+
+    const oldPromise = controller.loadProvider('openai', false)
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0]!.signal?.aborted, false)
+
+    // 模拟保存/重置设置：立即淘汰旧请求并拉起新请求
+    controller.invalidateAll(true)
+    assert.equal(pending[0]!.signal?.aborted, true)
+    assert.deepEqual(JSON.parse(JSON.stringify(controller.getState().byProvider)), {})
+
+    const freshPromise = controller.loadProvider('openai', false)
+    assert.equal(pending.length, 2)
+    pending[1]!.resolve({
+      ok: true,
+      providers: [{ provider: 'openai', ok: true, source: 'cli', models: [{ id: 'gpt-6.2-sol' }] }],
+    })
+    await freshPromise
+    assert.equal(controller.getState().byProvider.openai.models[0].id, 'gpt-6.2-sol')
+
+    // 即使旧请求随后 resolve，也不得覆盖新结果
+    pending[0]!.resolve({
+      ok: true,
+      providers: [{ provider: 'openai', ok: true, source: 'config', models: [{ id: 'stale-deleted-model' }] }],
+    })
+    await oldPromise
+    assert.equal(controller.getState().byProvider.openai.models[0].id, 'gpt-6.2-sol')
+
+    // dispose 时中止新的在途请求
+    const unmountPromise = controller.loadProvider('agy', true)
+    assert.equal(pending.length, 3)
+    assert.equal(pending[2]!.signal?.aborted, false)
+    controller.dispose()
+    assert.equal(pending[2]!.signal?.aborted, true)
+    pending[2]!.resolve({
+      ok: true,
+      providers: [{ provider: 'agy', ok: true, source: 'cli', models: [{ id: 'late-after-dispose' }] }],
+    })
+    await unmountPromise
+    assert.equal(controller.getState().byProvider.agy, undefined)
   })
 })

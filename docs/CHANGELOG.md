@@ -100,3 +100,103 @@
   - 已通过 `dsh plugin --profile desktop add link:/Volumes/SamsungSSD990PRO/GitHub/dsh-Subcon` 刷新本机 DeepSeek Harness 插件挂载。
 - **涉及文件**：`package.json`、`src/types.ts`、`src/runtime-state.ts`、`src/tools.ts`、`src/subagent-provider.ts`、`src/client.js`、`test/web-ui.test.ts`、`memory/progress.md`、`docs/CHANGELOG.md`
 - **提交信息**：`a7bf11c` feat(ui): render live Codex progress inline in conversations
+
+## 2026-12-05 14:02 (+08:00)
+
+- **用户需求**：排查侧栏看不到插件设置的原因，并将 `dsh-subcon` 安装到内置盘以脱离外置盘 `/Volumes/SamsungSSD990PRO` 挂载时序依赖。
+- **实际改动**：
+  - 排查确认根因为 DSH 启动（`12:09:47`）早于外置盘挂载（`12:10:02`），导致 `link:` 软链失效并被 `loadProfileDirectory` 静默跳过。
+  - 新增 `tsconfig.build.json`（`rootDir: "./src"`, `outDir: "./dist"`），调整 `package.json` 的 `main`/`types`/`exports["."]` 指向 `./dist/index.js`（及 `.d.ts`）、`files` 包含 `dist` 与 `src/client.js`、增加 `prepack` 自动构建，解决包解压进入 `node_modules/` 后 Node.js 报 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` 无法加载 `.ts` 的问题。
+  - 执行 `npm pack` 将编译包存放于内置盘 `~/.dsh/local-plugins/dsh-subcon/dsh-subcon-0.1.0.tgz`，通过 `dsh plugin --profile desktop remove` + `add file:...` 替换为内置盘实体安装。
+- **验证**：
+  - `npm run typecheck && npm run build && npm test`：通过，51/51 单测通过。
+  - 文件系统核验：`~/.dsh/profiles/desktop/node_modules/dsh-subcon` 为内置盘真实目录（非软链），`package.json` 与 `pnpm-lock.yaml` 中对 `SamsungSSD990PRO` 引用数为 `0`。
+  - DeepSeek Harness `app.asar` 真实运行时验证：`skippedBundles: []`、`linkedRoots: []`、`fiberState: 2`（ACTIVE）、7 个 `/dsh-subcon/*` 路由全部注册、`ClientModuleRegistry` 指向内置盘 `src/client.js`、`SCHEMAS_DIR` 存在。
+- **涉及文件**：`tsconfig.build.json`、`package.json`、`memory/gotchas.md`、`memory/progress.md`、`docs/CHANGELOG.md`
+- **提交信息**：待提交
+
+## 2026-12-05 17:27 (+08:00)
+
+- **用户需求**：按截图中的参数热配置调整插件默认设置（`defaultSandbox: danger-full-access`、`defaultEphemeral: false`，其余参数保持与截图一致）。
+- **实际改动**：
+  - `src/config.ts`：`defaultSandbox` 默认值由 `workspace-write` 改为 `danger-full-access`，`defaultEphemeral` 默认值由 `true` 改为 `false`（其余默认项 `defaultReviewSandbox: read-only`、留空主槽模型、`seniorEffort: high`、`juniorEffort: medium`、`defaultWebSearch: live`、`firstEventTimeoutSec: 150`、`idleTimeoutSec: 900`、`maxTotalTimeoutSec: 0`、`isolationMode: true`、`includeCompletionGuidelines: true`、`neutralizeFraming: true`、`defaultStructuredOutput: false`、`defaultNetworkAccess: true` 已与目标一致）。
+  - `src/client.js`：前端配置同步回退值对齐为 `defaultSandbox || 'danger-full-access'` 与 `Boolean(settings.defaultEphemeral)`；调整默认执行沙箱下拉顺序与临时会话开关描述文案。
+  - `src/types.ts`、`src/system-prompt.ts`、`src/tools.ts`、`README.md`：同步默认值注释、系统提示词指引、工具参数说明与配置示例。
+  - `test/config-routing.test.ts`、`test/runner.test.ts`、`test/web-ui.test.ts`：覆盖全部默认配置项断言、默认命令行参数（`--dangerously-bypass-approvals-and-sandbox` 且不带 `--ephemeral`）与显式覆盖回归、以及损坏配置回退默认值的断言。
+- **验证**：
+  - `npm run typecheck && npm run build && npm test && node --check src/client.js`：通过（51/51 单测通过）。
+  - `node src/cli.ts dry-run "测试默认配置"`：核验 `sandbox: "danger-full-access"`、`isolated: true`、`ephemeral: false`、`structuredOutput: false`、`web_search="live"` 与 `--dangerously-bypass-approvals-and-sandbox`。
+- **涉及文件**：`src/config.ts`、`src/types.ts`、`src/client.js`、`src/system-prompt.ts`、`src/tools.ts`、`README.md`、`test/config-routing.test.ts`、`test/runner.test.ts`、`test/web-ui.test.ts`、`memory/progress.md`、`docs/CHANGELOG.md`
+- **提交信息**：待提交
+
+## 2026-12-05 17:52 (+08:00)
+
+- **用户需求**：排查当天任务未外包给 Codex 的原因，并改为默认主动派单、把尽可能多的执行工作交给 Codex。
+- **实际改动**：
+  - `src/system-prompt.ts`：在 `plugin:dsh-subcon` 注入段落新增「默认主动派单规则（无需用户提醒）」，明确主代理负责摸底、拆包、契约冻结与验收，开发/修改/重构/排错/单测/脚本/配置/文档/深度分析/代码审查默认拆包调用 `codex_subcontract`（或已挂载的原生子代理 Provider）外包执行，并明确 4 项豁免边界、多包并行/分波次策略、`resume` 续跑与 ≥4 文件 `review` 审查。
+  - `src/tools.ts`：在 `codex_subcontract`、`codex_subcontract_resume`、`codex_subcontract_review` 工具描述开头强化「默认优先外包入口 / 外包返工续跑 / 默认收口审查」指引，确保 `ptc` 等工具选择场景直接可见。
+  - `test/plugin.test.ts` 与 `README.md`：补充 tools-only / subagent-only 场景下默认主动派单提示词与工具描述断言，同步更新通道 3 说明。
+  - 重新打包 `dsh-subcon-0.1.0.tgz` 至 `~/.dsh/local-plugins/dsh-subcon/`，执行 `dsh plugin --profile desktop remove` + `add file:...` 将本次改动与 17:27 默认配置一并安装到本机 `desktop` profile。
+- **验证**：
+  - `npm run typecheck && npm run build && node --check src/client.js`：通过。
+  - 单元测试：全部 51 项通过（`test/*.test.ts` 其余套件 38/38 + `test/web-ui.test.ts` 13/13 含真实本地 HTTP SSE 测试）。
+  - 安装核验：确认 `~/.dsh/profiles/desktop/node_modules/dsh-subcon` 为非软链实体目录，解压后的 `dist/system-prompt.js`、`dist/tools.js`、`dist/config.js` 已包含默认主动派单规则、`默认优先外包入口` 与 `danger-full-access` / `defaultEphemeral: false` 默认值。
+- **涉及文件**：`src/system-prompt.ts`、`src/tools.ts`、`test/plugin.test.ts`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
+- **提交信息**：待提交
+
+## 2026-12-05 18:30 (+08:00)
+
+- **用户需求**：再支持外包给 `agy`（Antigravity CLI），并与 Codex 实现负载均衡和故障转移。
+- **实际改动**：
+  - **AGY CLI 原生执行适配（`src/agy-cli.ts`、`src/codex-cli.ts`、`src/jsonl.ts`）**：实测验证本机 `agy` CLI 协议（`--input-format stream-json --output-format stream-json --disable-slash-commands`），实现跨平台 `agy` 探测（`agyBin` / `DSH_SUBCON_AGY_BIN` / `AGY_BIN` / `PATH` / POSIX 常见目录与 Windows `.cmd` shim 绕过）、沙箱映射（`danger-full-access` → `--dangerously-skip-permissions`，`workspace-write` / `read-only` → `--mode auto --sandbox`，规避 `--mode plan` 与 `--disable-slash-commands` 冲突）、`--conversation` 续跑、`--json-schema` 结构化输出、`init`/`step_update`/`result` 流解析、Token 用量归一化（`cache_read_tokens` → `cached_input_tokens`，`thinking_tokens` → `reasoning_output_tokens`）与 AGY 限额/认证/权限错误分类。
+  - **负载均衡与自动故障转移引擎（`src/balancer.ts`、`src/types.ts`、`src/config.ts`、`src/runner.ts`）**：新增 `ProviderKind = 'builtin_agy'` 与内置 `DEFAULT_AGY_PROVIDER`；默认启用 `workMode: 'load_balance'`、`loadBalanceStrategy: 'least_busy'`（最少并发优先、空闲轮询；可选 `round_robin`）、`slots: { primary: 'openai', secondary: 'agy' }`、`failoverEnabled: true`、`failoverCooldownSec: 120`。任一后端遇到限额、认证失败、模型无权限、超时、启动/执行异常或缺失可执行文件时自动故障转移到另一可用后端（若中途已跑命令则附带工作区状态复核提示），并按错误类型进入冷却期（限额/认证/权限类至少 300s，其余指数退避至 4x；全冷却时 half-open 试探最早到期后端）；`resume` 基于有界 `sessionProviders` 自动归属原后端且严禁跨后端故障转移；显式指定 `provider`、用户取消与 `repo_or_trust_error` 不触发误切换；`worktree=true` 自动限定 `builtin_openai`。
+  - **运行时状态、Web API、工具、提示词与前端面板（`src/runtime-state.ts`、`src/tools.ts`、`src/subagent-provider.ts`、`src/system-prompt.ts`、`src/web-api.ts`、`src/client.js`、`src/cli.ts`、`src/index.ts`）**：`SubconRuntimeState` 持有独立 `SubconLoadBalancer`，实时响应故障转移后的 `route` 变更并持久化 `workMode`/`loadBalanceStrategy`/`failoverEnabled`/`failoverCooldownSec`/`agyModel` 热配置；新增本地受保护接口 `POST /dsh-subcon/failover/reset` 一键重置熔断冷却；`/dry-run` 与 `src/cli.ts dry-run` 支持 `--provider` 选择；前端面板展示 Codex 与 AGY 双端体检状态、各后端实时负载/冷却徽标、熔断重置按钮、调度与故障转移热配置项以及监控卡片故障转移轨迹徽标。
+  - **测试与文档（`test/agy-failover.test.ts`、`test/config-routing.test.ts`、`test/runner.test.ts`、`test/plugin.test.ts`、`test/web-ui.test.ts`、`README.md`）**：新增 `test/agy-failover.test.ts` 覆盖真实 mock `agy` 子进程、双向负载均衡、双向自动故障转移、冷却与 half-open 试探、`resume` 会话亲和、取消/显式后端/worktree 边界与双端体检，并同步更新其余 4 个测试集与文档。
+- **验证**：
+  - `npm run typecheck && npm run build && node --check src/client.js`：通过（0 错误）。
+  - `npm test`：56/56 全部通过（9 个测试套件，含真实本地 HTTP SSE 与 mock `codex`/`agy` 子进程）。
+  - `node src/cli.ts health`：本机 `/opt/homebrew/bin/codex`（`codex-cli 0.173.0`）与 `/Users/oyamahappa/.local/bin/agy`（`1.5.25`）均探测就绪。
+  - `node src/cli.ts dry-run --provider agy "检查订单接口幂等性"`：零配额预览生成的 `agy` 命令行与包装文本符合预期。
+  - 注：本次 Wave 1 派发给 Codex 后其在写完 7 个核心文件收尾阶段触发 `quota_exhausted`，已按规范由 Antigravity 直接接管完成审查、Bug 修复（恢复命令文本脱敏预览、补齐 `unref` 与并发取消收口、修复失效 `sessionProviders` 亲和校验）、Wave 2 集成与全量验证。
+- **涉及文件**：`src/types.ts`、`src/config.ts`、`src/codex-cli.ts`、`src/agy-cli.ts`、`src/jsonl.ts`、`src/balancer.ts`、`src/runner.ts`、`src/runtime-state.ts`、`src/tools.ts`、`src/subagent-provider.ts`、`src/system-prompt.ts`、`src/web-api.ts`、`src/client.js`、`src/cli.ts`、`src/index.ts`、`test/agy-failover.test.ts`、`test/config-routing.test.ts`、`test/runner.test.ts`、`test/plugin.test.ts`、`test/web-ui.test.ts`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
+- **提交信息**：待提交
+
+## 2026-12-06 10:05 (+08:00)
+
+- **用户需求**：为 `dsh-Subcon` 增加自动拉取模型列表能力（后端发现与缓存、本地接口、工具/CLI 与设置面板选择器）。
+- **实际改动**：
+  - **模型发现与并发缓存引擎（`src/models.ts`、`src/types.ts`、`src/index.ts`）**：
+    - `builtin_openai`：异步执行 `codex debug models`（16 MiB stdout 限流，容忍前置非 JSON 警告，按 `priority` 排序、提取 `supportedEfforts`/`defaultEffort`/`contextWindow`，默认过滤 `visibility === 'hide'` 并保留全隐藏目录的可见性约束；命令失败或空目录时降级 `--bundled`）。
+    - `builtin_agy`：异步执行 `agy models`（剥离 ANSI、按 `\r` 取最后非空段保留首行模型、过滤 spinner 与日志行、兼容空格与单 Tab 分隔）。
+    - `custom_responses`：优先流式读取 `modelCatalogFile`（16 MiB 上限），否则请求 `GET <baseUrl>/models`（仅携带该 Provider 的 `envKey` Bearer 头，拒绝 URL 内嵌凭据、流式 16 MiB 限流、网络异常脱敏），失败时降级返回静态 `provider.models`。
+    - `ModelCatalogCache`：5 分钟 TTL 缓存、按有效超时隔离的并发去重、失败不长缓存、`clear()` 防旧结果回填、`dispose()` 中止全部在途探测；子进程非零退出/信号/超时/取消统一走 `killProcessTree` 回收整个进程组。
+  - **运行时状态、本地 Web API、工具与 CLI（`src/runtime-state.ts`、`src/web-api.ts`、`src/tools.ts`、`src/cli.ts`）**：
+    - `SubconRuntimeState` 接入 `listModels()` 并在配置变更时清空缓存、卸载时调用 `dispose()` 中止在途探测。
+    - 新增 `GET /dsh-subcon/models`：受 `guardLocalRequest` 与 `Sec-Fetch-Site` 跨站拦截保护，严格校验重复/空白/非法查询参数（返回 400 不触发探测），并将客户端提前断连转换为 `AbortSignal` 传给缓存。
+    - 新增 `codex_subcontract_models` 工具与 `renderModelsResponse`；新增 `node src/cli.ts models [--provider openai|agy|all] [--refresh] [--include-hidden]`，严格校验参数（非法返回退出码 2）并在 `SIGINT`/`SIGTERM` 时等待进程树回收后退出。
+  - **前端设置面板（`src/client.js`）**：
+    - 新增 `ModelSelectorField`、`createModelCatalogController` 与 `buildModelSettingsPatch`：打开面板后按渠道并行拉取模型（Codex 约 1 秒先展示、AGY 后台独立填充），支持一键刷新、按渠道单独刷新、下拉选择模型与「留空沿用默认」、自定义输入锁定防失焦、主槽为 AGY 时去重为单一选择器、保存/重置后淘汰旧请求并重新拉取，以及组件卸载时中止在途请求。
+  - **审查与回归测试（`test/models.test.ts`、`test/plugin.test.ts`、`test/web-ui.test.ts`）**：完成 1 轮独立 `codex_review`（`90e66daa3b`）并修复全部 14 项 P1/P2/P3 问题（后端 10 项 + 前端 4 项），新增 27 项回归测试。
+- **验证**：
+  - `npm run typecheck && npm run build && node --check src/client.js`：全部通过（0 错误）。
+  - `npm test`：83/83 全部通过（10 个测试套件，含真实 mock 子进程、回环 HTTP 分块限流与断连取消、CLI 信号回收与前端控制器单测）。
+  - 实机验证 `node src/cli.ts models`：成功拉取到 Codex 8 个模型（`source: "cli"`）与 AGY 20 个模型（`source: "cli"`）。
+- **涉及文件**：`src/models.ts`、`src/types.ts`、`src/runtime-state.ts`、`src/web-api.ts`、`src/tools.ts`、`src/cli.ts`、`src/index.ts`、`src/client.js`、`test/models.test.ts`、`test/plugin.test.ts`、`test/web-ui.test.ts`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
+- **提交信息**：待提交
+
+## 2026-12-06 10:28 (+08:00)
+
+- **用户需求**：让外部访客能轻松安装 `dsh-subcon` 插件，配置 npm + GitHub Release 双发流水线与一键安装说明。
+- **实际改动**：
+  - `LICENSE`：新增 MIT 开源协议文件（Copyright 2026 OyamaMeek）。
+  - `package.json`：补齐 `license`、`author`、`repository`、`homepage`、`bugs`、`publishConfig`（`access: "public"`）与双后端描述/关键词；`files` 白名单显式包含 `LICENSE`、`README.md`、`assets`、`cordis.patch.yml`、`dist`、`schemas`、`src/client.js`；将 `prepack` 替换为 `prepare: "npm run build"`（`npm pack`、`npm publish` 与 Git 源码安装均自动触发单次构建，避免重复编译）。
+  - `.github/workflows/ci.yml`：Push/PR 自动执行 Node 22.x `npm ci`、`npm run typecheck`、`npm run build`、`node --check src/client.js`、`npm test` 及 `npm pack --dry-run --json --ignore-scripts` 必需产物完整性校验。
+  - `.github/workflows/release.yml`：`v*` 标签或手动派发触发 3 段隔离流水线——`verify-and-pack`（校验标签与 `package.json` 版本一致、全量检查并打 `.tgz` 与固定名 `dsh-subcon.tgz` + `SHA256SUMS.txt`）→ `github-release`（创建/更新 GitHub Release 并附一键安装说明）与 `npm-publish`（发布同一份 `.tgz` 到 npm，兼容 `NPM_TOKEN` Secret 与 npm Trusted Publishing OIDC，prerelease 自动走 `--tag next`）。
+  - `README.md`：顶部新增徽章与「快速安装」专区，置顶展示 npm 与 GitHub Release `.tgz` 一行安装命令（区分 `desktop`/`web`/`cli` profile）、重启生效提示、更新/卸载命令及维护者双发流程，原本地 `link:` 与手写 `cordis.patch.yml` 整理至开发与进阶章节。
+- **验证**：
+  - `npm run typecheck && npm run build && node --check src/client.js`：通过。
+  - `npm test`：83/83 全部通过（9 个测试套件）。
+  - `npm pack --dry-run --json --ignore-scripts` 产物清单脚本校验通过（66 个文件，156,275 字节，确认包含 `dist/index.js`、`dist/index.d.ts`、`src/client.js`、`cordis.patch.yml`、`assets/icon.svg`、`LICENSE`、`schemas/*.schema.json`）；实测 `npm pack --dry-run` 仅触发一次 `prepare -> build`。
+  - Ruby YAML 解析器验证 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 语法通过；`git diff --check` 无空白错误。
+- **涉及文件**：`LICENSE`、`package.json`、`.github/workflows/ci.yml`、`.github/workflows/release.yml`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
+- **提交信息**：待提交

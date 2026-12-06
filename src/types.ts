@@ -4,10 +4,13 @@ export type WebSearchMode = 'disabled' | 'cached' | 'live'
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'
 export type DispatchTier = 'auto' | 'senior' | 'junior'
 export type ResolvedTier = 'senior' | 'junior'
-export type WorkMode = 'primary_only' | 'hybrid' | 'secondary_only'
+export type WorkMode = 'primary_only' | 'hybrid' | 'secondary_only' | 'load_balance'
+export type LoadBalanceStrategy = 'least_busy' | 'round_robin'
+export type StreamProtocol = 'codex' | 'agy'
 export type HybridStrategy = 'quality_first' | 'balanced' | 'economy_first'
 export type ReviewMode = 'uncommitted' | 'base' | 'commit'
-export type ProviderKind = 'builtin_openai' | 'custom_responses'
+export type ProviderKind = 'builtin_openai' | 'custom_responses' | 'builtin_agy'
+export type ModelSource = 'cli' | 'cli_bundled' | 'catalog_file' | 'http_api' | 'config' | 'none'
 export type TimeoutReason = 'first_event' | 'idle' | 'total'
 export type ErrorType =
   | 'timeout'
@@ -18,11 +21,73 @@ export type ErrorType =
   | 'cancelled'
   | 'execution_error'
 
+export interface FailoverAttempt {
+  readonly provider: string
+  readonly errorType?: ErrorType
+  readonly hint?: string
+}
+
+export interface FailoverSummary {
+  readonly attemptedProviders: readonly string[]
+  readonly failedAttempts: readonly FailoverAttempt[]
+}
+
+export interface ProviderHealthSnapshot {
+  readonly inFlight: number
+  readonly consecutiveFailures: number
+  readonly cooldownUntilMs: number
+  readonly cooldownRemainingSec: number
+  readonly totalSuccess: number
+  readonly totalFailures: number
+  readonly totalFailovers: number
+  readonly lastErrorType?: ErrorType
+  readonly lastErrorHint?: string
+  readonly lastErrorAt?: string
+}
+
 export interface ProviderModelEntry {
   readonly id: string
   readonly label?: string
   readonly tier?: ResolvedTier
   readonly contextWindow?: number
+}
+
+export interface DiscoveredModelEntry {
+  readonly id: string
+  readonly label?: string
+  readonly description?: string
+  readonly defaultEffort?: EffortLevel
+  readonly supportedEfforts?: readonly EffortLevel[]
+  readonly contextWindow?: number
+  readonly hidden?: boolean
+  readonly priority?: number
+  readonly source: Exclude<ModelSource, 'none'>
+}
+
+export interface ProviderModelsResult {
+  readonly provider: string
+  readonly kind: ProviderKind
+  readonly label: string
+  readonly ok: boolean
+  readonly source: ModelSource
+  readonly cached: boolean
+  readonly fetchedAt: string
+  readonly models: readonly DiscoveredModelEntry[]
+  readonly error?: string
+}
+
+export interface ModelsDiscoveryOptions {
+  readonly provider?: string
+  readonly refresh?: boolean
+  readonly includeHidden?: boolean
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+}
+
+export interface ModelsDiscoveryResponse {
+  readonly ok: boolean
+  readonly fetchedAt: string
+  readonly providers: readonly ProviderModelsResult[]
 }
 
 export interface ProviderConfig {
@@ -70,13 +135,15 @@ export interface DshSubconConfig {
   readonly toolPrefix?: string
   /** 显式指定 codex 可执行文件路径 */
   readonly codexBin?: string
+  readonly agyBin?: string
+  readonly agyModel?: string
   /** 零侵入隔离模式：默认开启 --ignore-user-config，不加载用户 config.toml */
   readonly isolationMode?: boolean
-  /** 默认是否开启 --ephemeral，避免污染本地 Codex 历史会话，默认 true */
+  /** 默认是否开启 --ephemeral，避免写入本地 Codex 历史会话，默认 false */
   readonly defaultEphemeral?: boolean
   /** 默认是否要求 Codex 返回结构化 JSON 报告，默认 false（按干净常规请求返回自然文本） */
   readonly defaultStructuredOutput?: boolean
-  /** 默认执行沙箱级别，默认 workspace-write */
+  /** 默认执行沙箱级别，默认 danger-full-access */
   readonly defaultSandbox?: SandboxMode
   /** 代码评审默认沙箱级别，默认 read-only */
   readonly defaultReviewSandbox?: SandboxMode
@@ -100,11 +167,15 @@ export interface DshSubconConfig {
   readonly maxTotalTimeoutSec?: number
   /** 终止子进程树时 SIGTERM 到 SIGKILL 的宽限毫秒数，默认 1500 */
   readonly disposeGraceMs?: number
-  /** 槽位工作模式，默认 primary_only（单槽开箱即用，预留 hybrid / secondary_only） */
+  /** 槽位工作模式，默认 load_balance */
   readonly workMode?: WorkMode
+  readonly loadBalanceStrategy?: LoadBalanceStrategy
+  readonly loadBalanceProviders?: readonly string[]
+  readonly failoverEnabled?: boolean
+  readonly failoverCooldownSec?: number
   /** 双模分工策略，默认 balanced */
   readonly hybridStrategy?: HybridStrategy
-  /** 主/副槽映射，默认 { primary: 'openai' } */
+  /** 主/副槽映射，默认 { primary: 'openai', secondary: 'agy' } */
   readonly slots?: Partial<SlotMapping>
   /** 可插拔 Provider 注册表（可覆写 openai 或扩展自定义 Responses API 副槽） */
   readonly providers?: Readonly<Record<string, Partial<ProviderConfig>>>
@@ -135,6 +206,8 @@ export interface ResolvedPluginConfig {
   readonly injectSystemPrompt: boolean
   readonly toolPrefix: string
   readonly codexBin?: string
+  readonly agyBin?: string
+  readonly agyModel?: string
   readonly isolationMode: boolean
   readonly defaultEphemeral: boolean
   readonly defaultStructuredOutput: boolean
@@ -151,6 +224,10 @@ export interface ResolvedPluginConfig {
   readonly maxTotalTimeoutSec: number
   readonly disposeGraceMs: number
   readonly workMode: WorkMode
+  readonly loadBalanceStrategy: LoadBalanceStrategy
+  readonly loadBalanceProviders: readonly string[]
+  readonly failoverEnabled: boolean
+  readonly failoverCooldownSec: number
   readonly hybridStrategy: HybridStrategy
   readonly slots: SlotMapping
   readonly providers: Readonly<Record<string, ProviderConfig>>
@@ -196,6 +273,7 @@ export interface RunActivityEntry {
 
 export interface RunProgressUpdate {
   stage: RunProgressStage
+  route?: CodexExecutionResult['route']
   phaseText: string
   eventCount: number
   commandsTotal: number
@@ -342,6 +420,7 @@ export interface CodexExecutionResult {
   readonly hint?: string
   readonly eventErrors?: readonly string[]
   readonly stderrTail?: string
+  readonly failover?: FailoverSummary
 }
 
 export type CodexRunResponse = CodexDryRunResult | CodexExecutionResult
@@ -351,8 +430,15 @@ export interface CodexHealthResult {
   readonly codexFound: boolean
   readonly codexPath: string | null
   readonly codexVersion: string | null
+  readonly agyFound: boolean
+  readonly agyPath: string | null
+  readonly agyVersion: string | null
   readonly bypassedCmdWrapper: boolean
   readonly workMode: WorkMode
+  readonly loadBalanceStrategy: LoadBalanceStrategy
+  readonly loadBalanceProviders: readonly string[]
+  readonly failoverEnabled: boolean
+  readonly failoverCooldownSec: number
   readonly hybridStrategy: HybridStrategy
   readonly isolationMode: boolean
   readonly defaultEphemeral: boolean
@@ -364,6 +450,14 @@ export interface CodexHealthResult {
     readonly envKey?: string
     readonly envConfigured?: boolean
     readonly defaultModel?: string
+    readonly binaryPath?: string | null
+    readonly version?: string | null
+    readonly inFlight?: number
+    readonly cooldownRemainingSec?: number
+    readonly consecutiveFailures?: number
+    readonly totalSuccess?: number
+    readonly totalFailures?: number
+    readonly lastErrorType?: ErrorType
   }[]
   readonly hint: string
 }

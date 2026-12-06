@@ -242,7 +242,7 @@ export function registerSubconWebApi(
             return
           }
           const cfg = state.getConfig()
-          const health = checkCodexHealth(cfg)
+          const health = checkCodexHealth(cfg, process.env, { balancer: state.getBalancer() })
           sendJson(res, 200, {
             ok: true,
             health,
@@ -265,8 +265,66 @@ export function registerSubconWebApi(
             sendJson(res, 405, { ok: false, error: 'GET or POST only' })
             return
           }
-          const health = checkCodexHealth(state.getConfig())
+          const health = checkCodexHealth(state.getConfig(), process.env, { balancer: state.getBalancer() })
           sendJson(res, 200, { ok: true, health })
+        },
+      }),
+    )
+
+    handles.push(
+      webServer.register({
+        kind: 'exact',
+        path: `${WEB_ROUTE_PREFIX}/models`,
+        handler: async (req: IncomingMessage, res: ServerResponse) => {
+          if (!guardLocalRequest(req, res)) return
+          if (req.method !== 'GET') {
+            sendJson(res, 405, { ok: false, error: 'GET only' })
+            return
+          }
+          const fetchSite = req.headers['sec-fetch-site']
+          if (fetchSite !== undefined && (typeof fetchSite !== 'string'
+            || !['same-origin', 'none'].includes(fetchSite.trim().toLowerCase()))) {
+            sendJson(res, 403, { ok: false, error: '拒绝跨站模型探测请求' })
+            return
+          }
+          let params: URLSearchParams
+          try {
+            params = new URL(req.url || '/dsh-subcon/models', 'http://localhost').searchParams
+          } catch {
+            sendJson(res, 400, { ok: false, error: '无效的模型列表请求 URL。' })
+            return
+          }
+          const providerValues = params.getAll('provider')
+          const refreshValues = params.getAll('refresh')
+          const hiddenValues = params.getAll('includeHidden')
+          const provider = providerValues[0]?.trim()
+          const validBoolean = (value: string | undefined) => value === undefined || ['1', 'true', '0', 'false'].includes(value)
+          if (providerValues.length > 1 || refreshValues.length > 1 || hiddenValues.length > 1
+            || provider === '' || !validBoolean(refreshValues[0]) || !validBoolean(hiddenValues[0])) {
+            sendJson(res, 400, { ok: false, error: '模型查询参数无效或重复。' })
+            return
+          }
+          if (provider && provider !== 'all' && !Object.hasOwn(state.getConfig().providers, provider)) {
+            sendJson(res, 400, { ok: false, error: '未知模型 Provider。' })
+            return
+          }
+          const isEnabled = (value: string | undefined) => value === '1' || value === 'true'
+          const controller = new AbortController()
+          const onClose = () => { if (!res.writableEnded) controller.abort() }
+          res.once('close', onClose)
+          try {
+            if (res.destroyed || res.closed || res.writableEnded) return
+            const { fetchedAt, providers } = await state.listModels({
+              provider,
+              refresh: isEnabled(refreshValues[0]),
+              includeHidden: isEnabled(hiddenValues[0]),
+              signal: controller.signal,
+            })
+            if (controller.signal.aborted || res.destroyed || res.closed || res.writableEnded) return
+            sendJson(res, 200, { ok: true, fetchedAt, providers, allOk: providers.length > 0 && providers.every((item) => item.ok) })
+          } finally {
+            res.removeListener('close', onClose)
+          }
         },
       }),
     )
@@ -291,7 +349,7 @@ export function registerSubconWebApi(
                 : body
               state.updateOverrides(patch)
             }
-            const health = checkCodexHealth(state.getConfig())
+            const health = checkCodexHealth(state.getConfig(), process.env, { balancer: state.getBalancer() })
             sendJson(res, 200, {
               ok: true,
               health,
@@ -337,11 +395,15 @@ export function registerSubconWebApi(
             const verificationCommands = Array.isArray(body.verificationCommands)
               ? body.verificationCommands.filter((x): x is string => typeof x === 'string')
               : undefined
+            const provider = typeof body.provider === 'string' && body.provider.trim()
+              ? body.provider.trim()
+              : undefined
             const result = await executeSubcontract(
               {
                 task,
                 cwd: process.cwd(),
                 taskType: body.taskType === 'general' ? 'general' : 'engineering',
+                provider,
                 filesHint,
                 acceptanceCriteria,
                 verificationCommands,
@@ -349,6 +411,7 @@ export function registerSubconWebApi(
                 dryRun: true,
               },
               state.getConfig(),
+              { balancer: state.getBalancer() },
             )
             sendJson(res, 200, { ok: true, preview: result })
           } catch (err) {
@@ -383,6 +446,37 @@ export function registerSubconWebApi(
             }
             const cancelled = await state.cancelRun(runId)
             sendJson(res, 200, { ok: true, cancelled, runs: state.listRuns() })
+          } catch (err) {
+            const status = typeof (err as { status?: unknown })?.status === 'number'
+              ? (err as { status: number }).status
+              : 400
+            sendJson(res, status, {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            })
+          }
+        },
+      }),
+    )
+
+    handles.push(
+      webServer.register({
+        kind: 'exact',
+        path: `${WEB_ROUTE_PREFIX}/failover/reset`,
+        handler: async (req, res) => {
+          if (!guardLocalRequest(req, res)) return
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: 'POST only' })
+            return
+          }
+          try {
+            const body = await readJsonBody(req)
+            const provider = typeof body.provider === 'string' && body.provider.trim()
+              ? body.provider.trim()
+              : undefined
+            state.resetBalancerHealth(provider)
+            const health = checkCodexHealth(state.getConfig(), process.env, { balancer: state.getBalancer() })
+            sendJson(res, 200, { ok: true, health })
           } catch (err) {
             const status = typeof (err as { status?: unknown })?.status === 'number'
               ? (err as { status: number }).status

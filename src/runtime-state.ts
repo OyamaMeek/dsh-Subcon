@@ -2,15 +2,21 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { resolvePluginConfig } from './config.ts'
+import { SubconLoadBalancer } from './balancer.ts'
+import { getProviderDisplayName, resolvePluginConfig } from './config.ts'
 import { boundedProgressUsage } from './jsonl.ts'
+import { ModelCatalogCache } from './models.ts'
 import { collectProgressSecrets, redactRawText } from './redaction.ts'
 import type {
   CodexExecutionResult,
   DshSubconConfig,
   EffortLevel,
   ErrorType,
+  FailoverSummary,
   HybridStrategy,
+  LoadBalanceStrategy,
+  ModelsDiscoveryOptions,
+  ModelsDiscoveryResponse,
   ResolvedPluginConfig,
   RunActivityEntry,
   RunProgressStage,
@@ -44,8 +50,12 @@ export interface UiRuntimeOverrides {
   readonly defaultNetworkAccess?: boolean
   readonly defaultWebSearch?: WebSearchMode
   readonly workMode?: WorkMode
+  readonly loadBalanceStrategy?: LoadBalanceStrategy
+  readonly failoverEnabled?: boolean
+  readonly failoverCooldownSec?: number
   readonly hybridStrategy?: HybridStrategy
   readonly model?: string
+  readonly agyModel?: string
   readonly seniorEffort?: EffortLevel
   readonly juniorEffort?: EffortLevel
   readonly firstEventTimeoutSec?: number
@@ -85,6 +95,7 @@ export interface TrackedRunRecord {
   readonly outputPreview?: string
   readonly errorType?: ErrorType
   readonly hint?: string
+  readonly failover?: FailoverSummary
 }
 
 const ALLOWED_OVERRIDE_KEYS = new Set<keyof UiRuntimeOverrides>([
@@ -98,8 +109,12 @@ const ALLOWED_OVERRIDE_KEYS = new Set<keyof UiRuntimeOverrides>([
   'defaultNetworkAccess',
   'defaultWebSearch',
   'workMode',
+  'loadBalanceStrategy',
+  'failoverEnabled',
+  'failoverCooldownSec',
   'hybridStrategy',
   'model',
+  'agyModel',
   'seniorEffort',
   'juniorEffort',
   'firstEventTimeoutSec',
@@ -134,7 +149,7 @@ function sanitizeOverrides(raw: unknown): UiRuntimeOverrides {
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
     if (!ALLOWED_OVERRIDE_KEYS.has(key as keyof UiRuntimeOverrides)) continue
     if (val === undefined || val === null) continue
-    if (key === 'model') {
+    if (key === 'model' || key === 'agyModel') {
       if (typeof val === 'string' && val.trim()) {
         out[key] = val.trim()
       }
@@ -158,6 +173,32 @@ function clipRoute(route: CodexExecutionResult['route'], secrets: readonly strin
     provider: clipPreview(route.provider, secrets, 160),
     model: route.model === null ? null : clipPreview(route.model, secrets, 160),
   }
+}
+
+function clipFailover(failover: FailoverSummary | undefined, secrets: readonly string[]): FailoverSummary | undefined {
+  if (!failover || failover.failedAttempts.length === 0) return undefined
+  return {
+    attemptedProviders: failover.attemptedProviders.map((provider) => clipPreview(provider, secrets, 160)),
+    failedAttempts: failover.failedAttempts.map((attempt) => ({
+      provider: clipPreview(attempt.provider, secrets, 160),
+      ...(attempt.errorType ? { errorType: attempt.errorType } : {}),
+      ...(attempt.hint ? { hint: clipPreview(attempt.hint, secrets, 240) } : {}),
+    })),
+  }
+}
+
+function resolveBackendLabel(
+  route: CodexExecutionResult['route'] | undefined,
+  config: ResolvedPluginConfig,
+  secrets: readonly string[],
+): string {
+  const key = route?.provider?.trim()
+  if (!key) return 'Codex'
+  const provider = config.providers[key]
+  if (provider) return clipPreview(getProviderDisplayName(provider), secrets, 60)
+  if (key.toLowerCase() === 'agy') return 'AGY'
+  if (key.toLowerCase() === 'openai') return 'Codex'
+  return clipPreview(key, secrets, 60)
 }
 
 function elapsedSince(startedAt: string, now: number): number {
@@ -212,6 +253,8 @@ export class SubconRuntimeState {
   private readonly settingsFilePath: string | null
   private overrides: UiRuntimeOverrides
   private effectiveConfig: ResolvedPluginConfig
+  private readonly balancer = new SubconLoadBalancer()
+  private readonly modelCatalog = new ModelCatalogCache()
   private readonly runs: TrackedRunRecord[] = []
   private readonly cancelHooks = new Map<string, () => Promise<void>>()
   private readonly pendingCancellations = new Map<string, Promise<void>>()
@@ -276,12 +319,27 @@ export class SubconRuntimeState {
     return this.effectiveConfig
   }
 
+  listModels(
+    options?: ModelsDiscoveryOptions,
+    env?: Readonly<Record<string, string | undefined>>,
+  ): Promise<ModelsDiscoveryResponse> {
+    return this.modelCatalog.listModels(this.effectiveConfig, env, options)
+  }
+
   getOverrides(): UiRuntimeOverrides {
     return { ...this.overrides }
   }
 
   getSettingsPath(): string | null {
     return this.settingsFilePath
+  }
+
+  getBalancer(): SubconLoadBalancer {
+    return this.balancer
+  }
+
+  resetBalancerHealth(providerKey?: string): void {
+    this.balancer.resetHealth(providerKey)
   }
 
   updateOverrides(patch: Record<string, unknown>): {
@@ -293,10 +351,10 @@ export class SubconRuntimeState {
       if (!ALLOWED_OVERRIDE_KEYS.has(key as keyof UiRuntimeOverrides)) {
         throw new Error(`dsh-subcon: 配置项 "${key}" 不支持通过面板热修改。`)
       }
-      if (val === null || val === undefined || (key === 'model' && typeof val === 'string' && !val.trim())) {
+      if (val === null || val === undefined || ((key === 'model' || key === 'agyModel') && typeof val === 'string' && !val.trim())) {
         delete next[key]
       } else {
-        next[key] = key === 'model' && typeof val === 'string' ? val.trim() : val
+        next[key] = (key === 'model' || key === 'agyModel') && typeof val === 'string' ? val.trim() : val
       }
     }
     const sanitized = sanitizeOverrides(next)
@@ -304,6 +362,7 @@ export class SubconRuntimeState {
     this.persistOverrides(sanitized)
     this.overrides = sanitized
     this.effectiveConfig = validatedConfig
+    this.modelCatalog.clear()
     return {
       config: validatedConfig,
       overrides: this.getOverrides(),
@@ -319,6 +378,7 @@ export class SubconRuntimeState {
     this.persistOverrides(empty)
     this.overrides = empty
     this.effectiveConfig = validatedConfig
+    this.modelCatalog.clear()
     return {
       config: validatedConfig,
       overrides: {},
@@ -350,6 +410,7 @@ export class SubconRuntimeState {
       ? clipPreview(params.dshSessionId, secrets, 160)
       : undefined
     const at = new Date().toISOString()
+    const backendLabel = resolveBackendLabel(params.route, this.effectiveConfig, secrets)
     const record: TrackedRunRecord = {
       runId,
       ...(callId ? { callId } : {}),
@@ -363,12 +424,12 @@ export class SubconRuntimeState {
       startedAt: at,
       lastEventAt: at,
       stage: 'starting',
-      phaseText: '已启动 Codex，等待首条响应…',
+      phaseText: `已启动 ${backendLabel}，等待首条响应…`,
       eventCount: 0,
       commandsTotal: 0,
       activeCommand: null,
       latestMessage: null,
-      recentActivities: [{ at, stage: 'starting', kind: 'lifecycle', summary: `已派发给 Codex（${params.operation}）` }],
+      recentActivities: [{ at, stage: 'starting', kind: 'lifecycle', summary: `已派发给 ${backendLabel}（${params.operation}）` }],
       canCancel: Boolean(params.cancel),
     }
     this.runs.unshift(record)
@@ -414,8 +475,11 @@ export class SubconRuntimeState {
     const added = activity && (last?.stage !== activity.stage || last.kind !== activity.kind || last.summary !== activity.summary)
     const nextSteps = update.steps === undefined ? prev.steps : sanitizeSteps(update.steps, secrets)
     const stepsChanged = !stepsEqual(prev.steps, nextSteps)
+    const nextRoute = update.route ? clipRoute(update.route, secrets) : prev.route
+    const routeChanged = Boolean(update.route && nextRoute?.provider !== prev.route?.provider)
     this.runs[idx] = {
       ...prev,
+      ...(nextRoute ? { route: nextRoute } : {}),
       stage: update.stage,
       phaseText: clipPreview(update.phaseText, secrets, 200),
       lastEventAt,
@@ -432,7 +496,7 @@ export class SubconRuntimeState {
       steps: nextSteps,
       recentActivities: activity && added ? appendActivity(prev, activity) : prev.recentActivities,
     }
-    this.notifyRuns(prev.stage !== update.stage || Boolean(added) || stepsChanged)
+    this.notifyRuns(prev.stage !== update.stage || Boolean(added) || stepsChanged || routeChanged)
   }
 
   finishRun(runId: string, result: CodexExecutionResult): void {
@@ -455,6 +519,7 @@ export class SubconRuntimeState {
       outputPreview: result.output ? clipPreview(result.output, secrets) : undefined,
       errorType: result.errorType,
       hint: result.hint ? clipPreview(result.hint, secrets) : undefined,
+      failover: clipFailover(result.failover, secrets),
     })
   }
 
@@ -476,7 +541,13 @@ export class SubconRuntimeState {
   ): void {
     const now = Date.now()
     const at = new Date(now).toISOString()
-    const summary = status === 'completed' ? 'Codex 执行完成' : status === 'cancelled' ? 'Codex 执行已取消' : 'Codex 执行失败'
+    const secrets = collectProgressSecrets(this.effectiveConfig)
+    const backendLabel = resolveBackendLabel(fields.route ?? prev.route, this.effectiveConfig, secrets)
+    const summary = status === 'completed'
+      ? `${backendLabel} 执行完成`
+      : status === 'cancelled'
+        ? `${backendLabel} 执行已取消`
+        : `${backendLabel} 执行失败`
     const finalSteps = prev.steps?.map((step) => {
       if (step.status !== 'in_progress') return step
       return {
@@ -540,6 +611,10 @@ export class SubconRuntimeState {
       elapsedSec: run.status === 'running' ? elapsedSince(run.startedAt, now) : run.elapsedSec,
       route: run.route && { ...run.route },
       usage: run.usage && { ...run.usage },
+      failover: run.failover && {
+        attemptedProviders: [...run.failover.attemptedProviders],
+        failedAttempts: run.failover.failedAttempts.map((attempt) => ({ ...attempt })),
+      },
       steps: run.steps?.map((step) => ({ ...step })),
       recentActivities: run.recentActivities?.map((activity) => ({ ...activity })),
     }))
@@ -554,6 +629,7 @@ export class SubconRuntimeState {
   }
 
   dispose(): void {
+    this.modelCatalog.dispose()
     this.runListeners.clear()
     this.clearNotifyTimer()
   }
@@ -585,6 +661,7 @@ export class SubconRuntimeState {
   toPublicSettingsView(): Record<string, unknown> {
     const cfg = this.effectiveConfig
     const primary = cfg.providers[cfg.slots.primary]
+    const agy = cfg.providers.agy
     return {
       providerName: cfg.providerName,
       toolPrefix: cfg.toolPrefix,
@@ -601,9 +678,15 @@ export class SubconRuntimeState {
       defaultNetworkAccess: cfg.defaultNetworkAccess,
       defaultWebSearch: cfg.defaultWebSearch,
       workMode: cfg.workMode,
+      loadBalanceStrategy: cfg.loadBalanceStrategy,
+      loadBalanceProviders: [...cfg.loadBalanceProviders],
+      failoverEnabled: cfg.failoverEnabled,
+      failoverCooldownSec: cfg.failoverCooldownSec,
       hybridStrategy: cfg.hybridStrategy,
+      slots: { ...cfg.slots },
       hasSecondarySlot: Boolean(cfg.slots.secondary),
       model: primary?.defaultModel ?? '',
+      agyModel: cfg.agyModel ?? agy?.defaultModel ?? '',
       seniorEffort: primary?.defaultSeniorEffort ?? 'high',
       juniorEffort: primary?.defaultJuniorEffort ?? 'medium',
       firstEventTimeoutSec: cfg.firstEventTimeoutSec,

@@ -1,8 +1,8 @@
 import type {
-  DispatchTier,
   DshSubconConfig,
   EffortLevel,
   HybridStrategy,
+  LoadBalanceStrategy,
   ProviderConfig,
   ResolvedPluginConfig,
   ResolvedRoute,
@@ -17,7 +17,8 @@ export const VALID_TASK_TYPES = ['engineering', 'general'] as const
 export const VALID_SANDBOXES: readonly SandboxMode[] = ['read-only', 'workspace-write', 'danger-full-access']
 export const VALID_WEB_SEARCH: readonly WebSearchMode[] = ['disabled', 'cached', 'live']
 export const VALID_EFFORTS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
-export const VALID_WORK_MODES: readonly WorkMode[] = ['primary_only', 'hybrid', 'secondary_only']
+export const VALID_WORK_MODES: readonly WorkMode[] = ['primary_only', 'hybrid', 'secondary_only', 'load_balance']
+export const VALID_LOAD_BALANCE_STRATEGIES: readonly LoadBalanceStrategy[] = ['least_busy', 'round_robin']
 export const VALID_HYBRID_STRATEGIES: readonly HybridStrategy[] = ['quality_first', 'balanced', 'economy_first']
 export const VALID_REVIEW_MODES = ['uncommitted', 'base', 'commit'] as const
 
@@ -35,6 +36,20 @@ export const DEFAULT_OPENAI_PROVIDER: ProviderConfig = {
   supportsOutputSchema: true,
   reasoningSummary: 'concise',
   verbosity: 'medium',
+}
+
+export const DEFAULT_AGY_PROVIDER: ProviderConfig = {
+  id: 'agy',
+  kind: 'builtin_agy',
+  providerId: 'agy',
+  label: 'Antigravity CLI (Local Auth)',
+  defaultSeniorEffort: 'high',
+  defaultJuniorEffort: 'medium',
+  supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+  effortMap: { ultra: 'max' },
+  supportsVerbosity: false,
+  supportsWebSearch: true,
+  supportsOutputSchema: true,
 }
 
 function assertNonNegativeFinite(field: string, value: number): number {
@@ -60,7 +75,7 @@ function assertInSet<T extends string>(field: string, value: string, allowed: re
 
 function normalizeProvider(key: string, partial: Partial<ProviderConfig>, base?: ProviderConfig): ProviderConfig {
   const kind = partial.kind ?? base?.kind ?? 'custom_responses'
-  if (kind !== 'builtin_openai' && kind !== 'custom_responses') {
+  if (kind !== 'builtin_openai' && kind !== 'custom_responses' && kind !== 'builtin_agy') {
     throw new Error(`dsh-subcon: Provider "${key}" 的 kind 无效：${String(kind)}`)
   }
   const providerId = (partial.providerId ?? base?.providerId ?? key).trim()
@@ -87,11 +102,12 @@ function normalizeProvider(key: string, partial: Partial<ProviderConfig>, base?:
     defaultSeniorEffort: partial.defaultSeniorEffort ?? base?.defaultSeniorEffort,
     defaultJuniorModel: partial.defaultJuniorModel ?? base?.defaultJuniorModel,
     defaultJuniorEffort: partial.defaultJuniorEffort ?? base?.defaultJuniorEffort,
-    supportedEfforts: partial.supportedEfforts ?? base?.supportedEfforts ?? VALID_EFFORTS,
-    effortMap: partial.effortMap ?? base?.effortMap ?? {},
+    supportedEfforts: partial.supportedEfforts ?? base?.supportedEfforts
+      ?? (kind === 'builtin_agy' ? DEFAULT_AGY_PROVIDER.supportedEfforts : VALID_EFFORTS),
+    effortMap: partial.effortMap ?? base?.effortMap ?? (kind === 'builtin_agy' ? DEFAULT_AGY_PROVIDER.effortMap : {}),
     supportsVerbosity: partial.supportsVerbosity ?? base?.supportsVerbosity ?? (kind === 'builtin_openai'),
-    supportsWebSearch: partial.supportsWebSearch ?? base?.supportsWebSearch ?? (kind === 'builtin_openai'),
-    supportsOutputSchema: partial.supportsOutputSchema ?? base?.supportsOutputSchema ?? (kind === 'builtin_openai'),
+    supportsWebSearch: partial.supportsWebSearch ?? base?.supportsWebSearch ?? (kind !== 'custom_responses'),
+    supportsOutputSchema: partial.supportsOutputSchema ?? base?.supportsOutputSchema ?? (kind !== 'custom_responses'),
     reasoningSummary: partial.reasoningSummary ?? base?.reasoningSummary ?? (kind === 'builtin_openai' ? 'concise' : 'none'),
     verbosity: partial.verbosity ?? base?.verbosity ?? 'medium',
     models: partial.models ?? base?.models,
@@ -109,25 +125,33 @@ export function resolvePluginConfig(raw: DshSubconConfig = {}): ResolvedPluginCo
     throw new Error(`dsh-subcon: 无效的 toolPrefix="${toolPrefix}"。`)
   }
 
-  const workMode = assertInSet('workMode', raw.workMode ?? 'primary_only', VALID_WORK_MODES)
+  const workMode = assertInSet('workMode', raw.workMode ?? 'load_balance', VALID_WORK_MODES)
+  const loadBalanceStrategy = assertInSet(
+    'loadBalanceStrategy', raw.loadBalanceStrategy ?? 'least_busy', VALID_LOAD_BALANCE_STRATEGIES,
+  )
+  const failoverCooldownSec = assertNonNegativeFinite('failoverCooldownSec', raw.failoverCooldownSec ?? 120)
   const hybridStrategy = assertInSet('hybridStrategy', raw.hybridStrategy ?? 'balanced', VALID_HYBRID_STRATEGIES)
-  const defaultSandbox = assertInSet('defaultSandbox', raw.defaultSandbox ?? 'workspace-write', VALID_SANDBOXES)
+  const defaultSandbox = assertInSet('defaultSandbox', raw.defaultSandbox ?? 'danger-full-access', VALID_SANDBOXES)
   const defaultReviewSandbox = assertInSet('defaultReviewSandbox', raw.defaultReviewSandbox ?? 'read-only', VALID_SANDBOXES)
   const defaultWebSearch = assertInSet('defaultWebSearch', raw.defaultWebSearch ?? 'live', VALID_WEB_SEARCH)
 
-  const providers: Record<string, ProviderConfig> = {
+  const providers: Record<string, ProviderConfig> = Object.assign(Object.create(null), {
     openai: { ...DEFAULT_OPENAI_PROVIDER },
-  }
+    agy: { ...DEFAULT_AGY_PROVIDER },
+  })
 
   if (raw.providers) {
     for (const [key, partial] of Object.entries(raw.providers)) {
       if (!partial) continue
-      providers[key] = normalizeProvider(key, partial, providers[key])
+      const base = providers[key]
+      providers[key] = normalizeProvider(key, partial, !partial.kind || partial.kind === base?.kind ? base : undefined)
     }
   }
 
   const primaryKey = (raw.slots?.primary ?? 'openai').trim()
-  const secondaryKey = raw.slots?.secondary?.trim() || undefined
+  const secondaryKey = raw.slots && 'secondary' in raw.slots
+    ? raw.slots.secondary?.trim() || undefined
+    : primaryKey === 'agy' ? undefined : 'agy'
 
   if (!providers[primaryKey]) {
     throw new Error(`dsh-subcon: 主槽 Provider "${primaryKey}" 未在 providers 中定义。`)
@@ -137,6 +161,17 @@ export function resolvePluginConfig(raw: DshSubconConfig = {}): ResolvedPluginCo
   }
   if ((workMode === 'hybrid' || workMode === 'secondary_only') && !secondaryKey) {
     throw new Error(`dsh-subcon: workMode="${workMode}" 需要配置 slots.secondary 并在 providers 中定义对应副槽。`)
+  }
+
+  if (raw.loadBalanceProviders !== undefined && (!Array.isArray(raw.loadBalanceProviders)
+    || raw.loadBalanceProviders.some((key) => typeof key !== 'string'))) {
+    throw new Error('dsh-subcon: loadBalanceProviders 必须是 Provider 标识数组。')
+  }
+  const loadBalanceProviders = raw.loadBalanceProviders === undefined
+    ? [primaryKey, ...(secondaryKey && secondaryKey !== primaryKey ? [secondaryKey] : [])]
+    : [...new Set(raw.loadBalanceProviders.map((key) => key.trim()))]
+  if (loadBalanceProviders.length === 0 || loadBalanceProviders.some((key) => !key || !providers[key])) {
+    throw new Error('dsh-subcon: loadBalanceProviders 必须至少包含一个已在 providers 中定义的非空标识。')
   }
 
   // 将顶层快捷模型与推理强度覆写应用到主槽 Provider
@@ -159,6 +194,16 @@ export function resolvePluginConfig(raw: DshSubconConfig = {}): ResolvedPluginCo
   }
   providers[primaryKey] = patchedPrimary
 
+  const agyModel = raw.agyModel?.trim() || undefined
+  if (agyModel && providers.agy) {
+    providers.agy = {
+      ...providers.agy,
+      defaultModel: agyModel,
+      defaultSeniorModel: agyModel,
+      defaultJuniorModel: agyModel,
+    }
+  }
+
   return {
     providerName,
     enableSubagentProvider: raw.enableSubagentProvider ?? true,
@@ -166,8 +211,10 @@ export function resolvePluginConfig(raw: DshSubconConfig = {}): ResolvedPluginCo
     injectSystemPrompt: raw.injectSystemPrompt ?? true,
     toolPrefix,
     codexBin: raw.codexBin?.trim() || undefined,
+    agyBin: raw.agyBin?.trim() || undefined,
+    agyModel,
     isolationMode: raw.isolationMode ?? true,
-    defaultEphemeral: raw.defaultEphemeral ?? true,
+    defaultEphemeral: raw.defaultEphemeral ?? false,
     defaultStructuredOutput: raw.defaultStructuredOutput ?? false,
     defaultSandbox,
     defaultReviewSandbox,
@@ -182,6 +229,10 @@ export function resolvePluginConfig(raw: DshSubconConfig = {}): ResolvedPluginCo
     maxTotalTimeoutSec: assertNonNegativeFinite('maxTotalTimeoutSec', raw.maxTotalTimeoutSec ?? 0),
     disposeGraceMs: assertPositiveFinite('disposeGraceMs', raw.disposeGraceMs ?? 1500),
     workMode,
+    loadBalanceStrategy,
+    loadBalanceProviders,
+    failoverEnabled: raw.failoverEnabled ?? true,
+    failoverCooldownSec,
     hybridStrategy,
     slots: {
       primary: primaryKey,
@@ -194,7 +245,7 @@ export function resolvePluginConfig(raw: DshSubconConfig = {}): ResolvedPluginCo
   }
 }
 
-function findProviderByModel(
+export function findProviderByModel(
   model: string,
   config: ResolvedPluginConfig,
 ): string | undefined {
@@ -248,6 +299,7 @@ export function resolveTier(
 export function resolveDispatchRoute(
   overrides: RouteRequestOverrides,
   config: ResolvedPluginConfig,
+  preferredProviderKey?: string,
 ): ResolvedRoute {
   const tier = resolveTier(overrides, config.hybridStrategy)
   const explicitProvider = overrides.provider?.trim()
@@ -256,44 +308,23 @@ export function resolveDispatchRoute(
     ? assertInSet('effort', overrides.effort, VALID_EFFORTS)
     : undefined
 
-  let slot: ResolvedRoute['slot'] = 'primary'
-  let providerKey = config.slots.primary
-
-  if (explicitProvider && explicitProvider !== 'auto') {
-    if (!config.providers[explicitProvider]) {
-      throw new Error(`dsh-subcon: 未知的 provider="${explicitProvider}"。`)
-    }
-    slot = explicitProvider === config.slots.primary
-      ? 'primary'
-      : explicitProvider === config.slots.secondary
-        ? 'secondary'
-        : 'explicit'
-    providerKey = explicitProvider
-  } else if (explicitModel) {
-    const matched = findProviderByModel(explicitModel, config)
-    if (matched) {
-      providerKey = matched
-      slot = matched === config.slots.primary
-        ? 'primary'
-        : matched === config.slots.secondary
-          ? 'secondary'
-          : 'explicit'
-    } else if (config.workMode === 'secondary_only' && config.slots.secondary) {
-      providerKey = config.slots.secondary
-      slot = 'secondary'
-    }
-  } else if (config.workMode === 'secondary_only' && config.slots.secondary) {
-    providerKey = config.slots.secondary
-    slot = 'secondary'
-  } else if (config.workMode === 'hybrid' && config.slots.secondary) {
-    const useSecondary = tier === 'junior' && !overrides.isReview
-    if (useSecondary) {
-      providerKey = config.slots.secondary
-      slot = 'secondary'
-    }
+  let providerKey = preferredProviderKey
+    ?? (explicitProvider && explicitProvider !== 'auto' ? explicitProvider : undefined)
+    ?? (explicitModel ? findProviderByModel(explicitModel, config) : undefined)
+  if (!providerKey) {
+    const useSecondary = config.workMode === 'secondary_only'
+      || (config.workMode === 'hybrid' && !explicitModel && tier === 'junior' && !overrides.isReview)
+    providerKey = (config.workMode === 'load_balance' ? config.loadBalanceProviders[0] : undefined)
+      ?? (useSecondary ? config.slots.secondary : undefined)
+      ?? config.slots.primary
   }
 
-  const provider = config.providers[providerKey]!
+  const provider = config.providers[providerKey]
+  if (!Object.hasOwn(config.providers, providerKey) || !provider) {
+    throw new Error(`dsh-subcon: 未知的 provider="${providerKey}"。`)
+  }
+  const slot = providerKey === config.slots.primary ? 'primary'
+    : providerKey === config.slots.secondary ? 'secondary' : 'explicit'
   const tierModel = tier === 'senior'
     ? (provider.defaultSeniorModel ?? provider.defaultModel)
     : (provider.defaultJuniorModel ?? provider.defaultModel)
@@ -314,4 +345,10 @@ export function resolveDispatchRoute(
     effort: resolvedEffort,
     requestedEffort: rawEffort,
   }
+}
+
+export function getProviderDisplayName(provider: ProviderConfig): string {
+  if (provider.kind === 'builtin_agy') return 'AGY'
+  if (provider.kind === 'builtin_openai') return 'Codex'
+  return provider.label || provider.providerId
 }

@@ -20,23 +20,48 @@ import {
 } from '../src/redaction.ts'
 
 describe('config & dual-slot extensible routing', () => {
-  it('resolves clean single-slot defaults out of the box', () => {
+  it('resolves clean dual-backend load-balance + failover defaults out of the box', () => {
     const cfg = resolvePluginConfig()
     assert.equal(cfg.providerName, 'codex-subcon')
-    assert.equal(cfg.workMode, 'primary_only')
+    assert.equal(cfg.workMode, 'load_balance')
+    assert.equal(cfg.loadBalanceStrategy, 'least_busy')
+    assert.deepEqual(cfg.loadBalanceProviders, ['openai', 'agy'])
+    assert.equal(cfg.failoverEnabled, true)
+    assert.equal(cfg.failoverCooldownSec, 120)
     assert.equal(cfg.isolationMode, true)
-    assert.equal(cfg.defaultEphemeral, true)
+    assert.equal(cfg.defaultEphemeral, false)
     assert.equal(cfg.defaultStructuredOutput, false)
-    assert.equal(cfg.defaultSandbox, 'workspace-write')
+    assert.equal(cfg.defaultSandbox, 'danger-full-access')
     assert.equal(cfg.defaultReviewSandbox, 'read-only')
+    assert.equal(cfg.defaultWebSearch, 'live')
+    assert.equal(cfg.defaultNetworkAccess, true)
+    assert.equal(cfg.includeCompletionGuidelines, true)
+    assert.equal(cfg.neutralizeFraming, true)
+    assert.equal(cfg.firstEventTimeoutSec, 150)
+    assert.equal(cfg.idleTimeoutSec, 900)
+    assert.equal(cfg.maxTotalTimeoutSec, 0)
+    assert.equal(cfg.providers.openai?.defaultModel, undefined)
+    assert.equal(cfg.providers.openai?.defaultSeniorEffort, 'high')
+    assert.equal(cfg.providers.openai?.defaultJuniorEffort, 'medium')
+    assert.equal(cfg.providers.agy?.kind, 'builtin_agy')
+    assert.equal(cfg.providers.agy?.defaultSeniorEffort, 'high')
+    assert.equal(cfg.providers.agy?.defaultJuniorEffort, 'medium')
     assert.equal(cfg.slots.primary, 'openai')
-    assert.equal(cfg.slots.secondary, undefined)
+    assert.equal(cfg.slots.secondary, 'agy')
 
     const route = resolveDispatchRoute({ taskType: 'engineering' }, cfg)
     assert.equal(route.slot, 'primary')
     assert.equal(route.providerKey, 'openai')
     assert.equal(route.model, undefined)
     assert.equal(route.effort, 'medium')
+
+    const agyRoute = resolveDispatchRoute({ provider: 'agy', effort: 'ultra' }, cfg)
+    assert.equal(agyRoute.slot, 'secondary')
+    assert.equal(agyRoute.providerKey, 'agy')
+    assert.equal(agyRoute.effort, 'max')
+
+    const withAgyModel = resolvePluginConfig({ agyModel: 'gemini-4-neon-high' })
+    assert.equal(withAgyModel.providers.agy?.defaultModel, 'gemini-4-neon-high')
   })
 
   it('exposes Cordis 4.x Standard Schema v1 Config contract', () => {
@@ -52,7 +77,7 @@ describe('config & dual-slot extensible routing', () => {
     const badType = Config['~standard'].validate('not-an-object')
     assert.ok(badType.issues && badType.issues.length > 0)
 
-    const badField = Config['~standard'].validate({ workMode: 'hybrid' })
+    const badField = Config['~standard'].validate({ workMode: 'hybrid', slots: { primary: 'openai', secondary: '' } })
     assert.ok(badField.issues && badField.issues[0]?.message.includes('slots.secondary'))
   })
 
@@ -114,7 +139,10 @@ describe('config & dual-slot extensible routing', () => {
   })
 
   it('rejects invalid configuration early', () => {
-    assert.throws(() => resolvePluginConfig({ workMode: 'hybrid' }), /slots\.secondary/)
+    assert.throws(() => resolvePluginConfig({ workMode: 'hybrid', slots: { primary: 'openai', secondary: '' } }), /slots\.secondary/)
+    assert.throws(() => resolvePluginConfig({ loadBalanceStrategy: 'random' as any }), /loadBalanceStrategy/)
+    assert.throws(() => resolvePluginConfig({ failoverCooldownSec: -5 }), /failoverCooldownSec/)
+    assert.throws(() => resolvePluginConfig({ loadBalanceProviders: ['unknown'] }), /loadBalanceProviders/)
     assert.throws(() => resolvePluginConfig({ firstEventTimeoutSec: -1 }), /非负数值/)
     assert.throws(() => resolvePluginConfig({ toolPrefix: '123-bad' }), /toolPrefix/)
     assert.throws(

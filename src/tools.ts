@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module'
+import { discoverModels } from './models.ts'
 import {
   checkCodexHealth,
   executeResume,
@@ -19,6 +20,8 @@ import type {
   DshToolDefinition,
   DshToolRunContext,
   EffortLevel,
+  ModelsDiscoveryOptions,
+  ModelsDiscoveryResponse,
   ResolvedPluginConfig,
   ReviewMode,
   SandboxMode,
@@ -163,9 +166,14 @@ export function renderCodexRunResponse(value: CodexRunResponse): readonly TextCo
     `elapsed=${value.elapsedSec}s`,
   ]
   if (value.route.model) headerParts.push(`model=${value.route.model}`)
+  if (value.failover && value.failover.failedAttempts.length > 0) {
+    headerParts.push(`failover=${value.failover.attemptedProviders.join('->')}`)
+  }
   if (value.sessionId && !value.ephemeral) headerParts.push(`sessionId=${value.sessionId}`)
 
-  const lines: string[] = [`[codex:${value.operation}] ${headerParts.join(' | ')}`]
+  const tag = value.route.provider === 'agy' ? 'agy' : 'codex'
+  const backendLabel = value.route.provider === 'agy' ? 'AGY' : 'Codex'
+  const lines: string[] = [`[${tag}:${value.operation}] ${headerParts.join(' | ')}`]
 
   if (value.ok) {
     if (value.structured) {
@@ -173,7 +181,7 @@ export function renderCodexRunResponse(value: CodexRunResponse): readonly TextCo
     } else if (value.output.trim()) {
       lines.push('', value.output.trim())
     } else {
-      lines.push('', '(Codex 已成功完成，未返回额外文本输出)')
+      lines.push('', `(${backendLabel} 已成功完成，未返回额外文本输出)`)
     }
     if (value.schemaWarning) {
       lines.push('', `注意: ${value.schemaWarning}`)
@@ -195,12 +203,37 @@ export function renderCodexRunResponse(value: CodexRunResponse): readonly TextCo
 }
 
 export function renderHealthResponse(value: CodexHealthResult): readonly TextContentBlock[] {
+  const providerSummary = value.providers.map((p) => {
+    const flags = [p.ready ? 'ready' : 'not-ready']
+    if (p.inFlight && p.inFlight > 0) flags.push(`inFlight=${p.inFlight}`)
+    if (p.cooldownRemainingSec && p.cooldownRemainingSec > 0) flags.push(`cooldown=${p.cooldownRemainingSec}s`)
+    return `${p.key}(${flags.join(',')})`
+  }).join(', ')
   const lines = [
-    `[codex:health] ok=${value.ok} | binary=${value.codexPath ?? 'not found'} | version=${value.codexVersion ?? 'unknown'}`,
-    `workMode=${value.workMode} | strategy=${value.hybridStrategy} | isolation=${value.isolationMode} | ephemeral=${value.defaultEphemeral} | sandbox=${value.defaultSandbox}`,
-    `providers: ${value.providers.map((p) => `${p.key}(${p.ready ? 'ready' : 'not-ready'})`).join(', ')}`,
+    `[subcon:health] ok=${value.ok} | codex=${value.codexPath ?? 'not found'}(${value.codexVersion ?? 'unknown'}) | agy=${value.agyPath ?? 'not found'}(${value.agyVersion ?? 'unknown'})`,
+    `workMode=${value.workMode} | lb=${value.loadBalanceStrategy} | failover=${value.failoverEnabled ? `on(${value.failoverCooldownSec}s)` : 'off'} | strategy=${value.hybridStrategy} | sandbox=${value.defaultSandbox}`,
+    `providers: ${providerSummary}`,
     value.hint,
   ]
+  return [{ type: 'text', text: lines.join('\n') }]
+}
+
+export function renderModelsResponse(value: ModelsDiscoveryResponse): readonly TextContentBlock[] {
+  const lines = [`[subcon:models] ok=${value.ok} | fetchedAt=${value.fetchedAt}`]
+  for (const provider of value.providers) {
+    lines.push(`${provider.provider} (${provider.label}) | ok=${provider.ok} | source=${provider.source} | cached=${provider.cached}`)
+    if (provider.error) lines.push(provider.error)
+    for (const model of provider.models) {
+      const details = [
+        model.label,
+        model.defaultEffort && `defaultEffort=${model.defaultEffort}`,
+        model.supportedEfforts?.length && `supportedEfforts=${model.supportedEfforts.join(',')}`,
+        model.contextWindow && `contextWindow=${model.contextWindow}`,
+        model.hidden && 'hidden',
+      ].filter(Boolean)
+      lines.push(`- ${model.id}${details.length ? ` | ${details.join(' | ')}` : ''}`)
+    }
+  }
   return [{ type: 'text', text: lines.join('\n') }]
 }
 
@@ -294,7 +327,7 @@ export function createSubconTools(
     {
       name: prefix,
       description:
-        '将明确拆解好的子任务包装成干净、自包含的常规用户请求，通过零侵入的本机 `codex exec` 外包给 Codex 执行并返回结果。默认启用 `--ignore-user-config` 与 `--ephemeral`，不会污染用户的本地 Codex 配置或历史对话。',
+        '【默认优先外包入口】除 1-2 行极小笔误微调或纯只读简单问答外，凡涉及功能开发、代码修改、重构、排错修复、单测补全、批量改动、脚本或文档编写，均应默认拆包优先调用本工具外包给本机 Codex / AGY（Antigravity CLI）执行（无需用户提醒）。默认启用 Codex 与 AGY 负载均衡及自动故障转移（任一后端限额/认证/超时/异常时自动切换到另一可用后端并进入冷却），也可通过 provider 显式指定 openai 或 agy。',
       parameters: {
         task: {
           type: 'string',
@@ -358,7 +391,7 @@ export function createSubconTools(
         },
         persistSession: {
           type: 'boolean',
-          description: '是否保留 Codex 会话以便后续调用 resume 返工（默认 false，使用 --ephemeral）。',
+          description: '是否保留 Codex 会话以便后续调用 resume 返工（默认沿用插件设置，默认为 true；设为 false 时附加 --ephemeral）。',
         },
         structuredOutput: {
           type: 'boolean',
@@ -371,7 +404,7 @@ export function createSubconTools(
         },
         provider: {
           type: 'string',
-          description: '可选，显式指定槽位 Provider 名称，默认 auto。',
+          description: '可选，显式指定后端 Provider（auto 自动负载均衡与故障转移 / openai 指定 Codex / agy 指定 Antigravity CLI）。',
         },
         model: {
           type: 'string',
@@ -406,8 +439,9 @@ export function createSubconTools(
       async execute(args, exec) {
         const cwd = await resolveToolCwd(args.cwd, ctx, exec)
         const cfg = getConfig()
+        const execOpts = runtimeState ? { balancer: runtimeState.getBalancer() } : undefined
         if (args.dryRun || !runtimeState) {
-          return executeSubcontract({ ...args, cwd, signal: exec?.signal }, cfg)
+          return executeSubcontract({ ...args, cwd, signal: exec?.signal }, cfg, execOpts)
         }
         let runId: string | null = null
         const handle = startSubcontractExecution({
@@ -415,7 +449,7 @@ export function createSubconTools(
           cwd,
           signal: exec?.signal,
           onProgress: (update) => { if (runId) runtimeState.updateRunProgress(runId, update) },
-        }, cfg)
+        }, cfg, execOpts)
         runId = runtimeState.beginRun({
           callId: typeof exec?.callId === 'string' ? exec.callId : undefined,
           dshSessionId: extractDshSessionId(exec?.agent) ?? (typeof exec?.sessionId === 'string' ? exec.sessionId : undefined),
@@ -443,7 +477,7 @@ export function createSubconTools(
     {
       name: `${prefix}_resume`,
       description:
-        '基于上一次开启 `persistSession=true` 返回的 UUID 格式 `sessionId`，将补充修改意见包装为自然的后续请求，调用 `codex exec -C <cwd> resume` 继续执行。',
+        '【外包返工续跑】基于上一次保留会话返回的 `sessionId`，自动归属原执行后端（Codex 或 AGY，不跨后端串流），将验收问题、补充修改意见或下一步任务包装为自然后续请求，让原会话在上下文中继续完成。',
       parameters: {
         sessionId: {
           type: 'string',
@@ -529,8 +563,9 @@ export function createSubconTools(
       async execute(args, exec) {
         const cwd = await resolveToolCwd(args.cwd, ctx, exec)
         const cfg = getConfig()
+        const execOpts = runtimeState ? { balancer: runtimeState.getBalancer() } : undefined
         if (args.dryRun || !runtimeState) {
-          return executeResume({ ...args, cwd, signal: exec?.signal }, cfg)
+          return executeResume({ ...args, cwd, signal: exec?.signal }, cfg, execOpts)
         }
         let runId: string | null = null
         const handle = startResumeExecution({
@@ -538,7 +573,7 @@ export function createSubconTools(
           cwd,
           signal: exec?.signal,
           onProgress: (update) => { if (runId) runtimeState.updateRunProgress(runId, update) },
-        }, cfg)
+        }, cfg, execOpts)
         runId = runtimeState.beginRun({
           callId: typeof exec?.callId === 'string' ? exec.callId : undefined,
           dshSessionId: extractDshSessionId(exec?.agent) ?? (typeof exec?.sessionId === 'string' ? exec.sessionId : undefined),
@@ -566,7 +601,7 @@ export function createSubconTools(
     {
       name: `${prefix}_review`,
       description:
-        '对 Git 仓库改动执行独立只读代码审查（默认 read-only 沙箱、--ephemeral 隔离）。普通审查调用 `codex exec review`，结构化审查（`structuredOutput=true`）走只读 `codex exec --output-schema` 并强校验返回结构。',
+        '【默认收口审查】对重要改动或跨多文件修改（如 ≥4 个文件）执行独立只读代码审查（默认 read-only 沙箱，支持 Codex 与 AGY 负载均衡及自动故障转移）。',
       parameters: {
         cwd: {
           type: 'string',
@@ -640,8 +675,9 @@ export function createSubconTools(
       async execute(args, exec) {
         const cwd = await resolveToolCwd(args.cwd, ctx, exec)
         const cfg = getConfig()
+        const execOpts = runtimeState ? { balancer: runtimeState.getBalancer() } : undefined
         if (args.dryRun || !runtimeState) {
-          return executeReview({ ...args, cwd, signal: exec?.signal }, cfg)
+          return executeReview({ ...args, cwd, signal: exec?.signal }, cfg, execOpts)
         }
         let runId: string | null = null
         const handle = startReviewExecution({
@@ -649,7 +685,7 @@ export function createSubconTools(
           cwd,
           signal: exec?.signal,
           onProgress: (update) => { if (runId) runtimeState.updateRunProgress(runId, update) },
-        }, cfg)
+        }, cfg, execOpts)
         runId = runtimeState.beginRun({
           callId: typeof exec?.callId === 'string' ? exec.callId : undefined,
           dshSessionId: extractDshSessionId(exec?.agent) ?? (typeof exec?.sessionId === 'string' ? exec.sessionId : undefined),
@@ -676,20 +712,52 @@ export function createSubconTools(
   const healthTool = wrapTool<Record<string, never>, CodexHealthResult>(
     {
       name: `${prefix}_health`,
-      description: '零配额检查本机 Codex CLI 路径、版本、隔离模式及已配置槽位是否就绪。',
+      description: '零配额检查本机 Codex 与 AGY CLI 路径、版本、负载均衡策略、故障冷却状态及已配置槽位是否就绪。',
       parameters: {},
       output: {
         schema: OBJECT_RESULT_OUTPUT_SCHEMA,
         render: (_args, value) => renderHealthResponse(value),
       },
       async execute() {
-        return checkCodexHealth(getConfig())
+        return checkCodexHealth(
+          getConfig(),
+          process.env,
+          runtimeState ? { balancer: runtimeState.getBalancer() } : undefined,
+        )
       },
     },
     options.defineTool,
   )
 
-  return [subcontractTool, resumeTool, reviewTool, healthTool]
+  const modelsTool = wrapTool<Pick<ModelsDiscoveryOptions, 'provider' | 'refresh' | 'includeHidden'>, ModelsDiscoveryResponse>(
+    {
+      name: `${prefix}_models`,
+      description: '查询外包 Provider 的可用模型列表、模型来源及探测状态。',
+      parameters: {
+        provider: { type: 'string', description: 'Provider 标识。省略或传 all 时查询所有 Provider。' },
+        refresh: { type: 'boolean', description: '强制刷新模型目录。' },
+        includeHidden: { type: 'boolean', description: '包含目录标记为隐藏的模型。' },
+      },
+      output: {
+        schema: OBJECT_RESULT_OUTPUT_SCHEMA,
+        render: (_args, value) => renderModelsResponse(value),
+      },
+      async execute(args, exec) {
+        const discoveryOptions = {
+          provider: args.provider?.trim() || undefined,
+          refresh: args.refresh,
+          includeHidden: args.includeHidden,
+          signal: exec?.signal,
+        }
+        return runtimeState
+          ? runtimeState.listModels(discoveryOptions)
+          : discoverModels(getConfig(), process.env, discoveryOptions)
+      },
+    },
+    options.defineTool,
+  )
+
+  return [subcontractTool, resumeTool, reviewTool, healthTool, modelsTool]
 }
 
 export function registerSubconTools(

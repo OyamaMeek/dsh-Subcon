@@ -26,6 +26,7 @@ window.__ModuleLoader__.load({
 .dsub-badges{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .dsub-badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:500;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));background:var(--dsw-alias-surface-secondary,rgba(128,128,128,.08))}
 .dsub-badge-ok{color:#0f766e;border-color:rgba(16,185,129,.35);background:rgba(16,185,129,.12)}
+.dsub-badge-warn{color:#b45309;border-color:rgba(245,158,11,.4);background:rgba(245,158,11,.12)}
 .dsub-badge-err{color:#b91c1c;border-color:rgba(239,68,68,.35);background:rgba(239,68,68,.12)}
 .dsub-badge-run{color:#1d4ed8;border-color:rgba(59,130,246,.35);background:rgba(59,130,246,.12)}
 .dsub-dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
@@ -37,7 +38,12 @@ window.__ModuleLoader__.load({
 .dsub-btn-danger{color:#dc2626;border-color:rgba(220,38,38,.35);background:rgba(220,38,38,.08)}
 .dsub-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
 .dsub-field{display:flex;flex-direction:column;gap:4px}
+.dsub-label-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .dsub-label{font-size:12px;font-weight:500;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.9))}
+.dsub-model-meta{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--dsw-alias-label-secondary,rgba(128,128,128,.85))}
+.dsub-model-stack{display:flex;flex-direction:column;gap:6px}
+.dsub-model-error{font-size:11px;color:#b91c1c;line-height:1.35;word-break:break-word}
+.dsub-btn-xs{padding:2px 7px;font-size:11px;border-radius:6px;line-height:1.35}
 .dsub-input,.dsub-select,.dsub-textarea{width:100%;box-sizing:border-box;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.3));border-radius:8px;padding:6px 10px;background:var(--dsw-alias-surface-base,transparent);color:var(--dsw-alias-label-primary,inherit);font:inherit}
 .dsub-textarea{min-height:74px;resize:vertical}
 .dsub-switches{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
@@ -142,13 +148,31 @@ window.__ModuleLoader__.load({
     }
 
     const LIVE_STAGE_TEXT = {
-      starting: '正在启动 Codex',
+      starting: '正在启动 后端',
       thinking: '正在思考 分析',
       running_command: '正在运行 命令',
       editing: '正在编辑 文件',
       responding: '正在生成 回复',
       tool_call: '正在运行 工具',
       finishing: '正在整理 结果',
+    }
+
+    function getRunBackendLabel(item) {
+      const provider = item && item.route && typeof item.route.provider === 'string'
+        ? item.route.provider.trim().toLowerCase()
+        : ''
+      if (provider === 'agy') return 'AGY'
+      if (provider === 'openai' || !provider) return 'Codex'
+      return item.route.provider
+    }
+
+    function formatFailoverTrail(item) {
+      const failover = item && item.failover
+      if (!failover || !Array.isArray(failover.failedAttempts) || failover.failedAttempts.length === 0) return null
+      const trail = Array.isArray(failover.attemptedProviders) && failover.attemptedProviders.length > 0
+        ? failover.attemptedProviders.join(' → ')
+        : failover.failedAttempts.map((a) => a.provider).join(' → ')
+      return `故障转移：${trail}`
     }
 
     const ACTIVITY_KIND_LABELS = {
@@ -188,7 +212,9 @@ window.__ModuleLoader__.load({
       const duration = formatChineseDuration(hasDuration ? elapsedSec : 0)
       if (!item) return `正在运行 任务 ${duration}`
       if (item.status === 'running') {
-        const prefix = LIVE_STAGE_TEXT[item.stage] || '正在运行 任务'
+        const prefix = item.stage === 'starting'
+          ? `正在启动 ${getRunBackendLabel(item)}`
+          : (LIVE_STAGE_TEXT[item.stage] || '正在运行 任务')
         return `${prefix} ${duration}`
       }
       const suffix = hasDuration ? ` · ${duration}` : ''
@@ -255,7 +281,7 @@ window.__ModuleLoader__.load({
 
       if (!isRunning && entries.length > 1) {
         const tail = entries[entries.length - 1]
-        if (tail && /^(Codex 执行完成|Codex 执行已取消|Codex 执行失败)$/.test(tail.text)) {
+        if (tail && /^(?:Codex|AGY)\s+执行(?:完成|已取消|失败)$/.test(tail.text)) {
           entries.pop()
         }
       }
@@ -272,7 +298,7 @@ window.__ModuleLoader__.load({
 
       if (entries.length === 0) {
         const fallbackText = (typeof item.phaseText === 'string' && item.phaseText.trim())
-          || (isRunning ? '已启动 Codex，等待首条响应…' : '任务已结束')
+          || (isRunning ? `已启动 ${getRunBackendLabel(item)}，等待首条响应…` : '任务已结束')
         return [{ text: fallbackText, status: isRunning ? 'in_progress' : terminalFallback }]
       }
 
@@ -868,6 +894,267 @@ window.__ModuleLoader__.load({
       )
     }
 
+    const CUSTOM_MODEL_SENTINEL = '__dsub_custom_model__'
+    const MODEL_SOURCE_LABELS = {
+      cli: 'CLI',
+      cli_bundled: '内置目录',
+      catalog_file: '目录文件',
+      http_api: 'API',
+      config: '静态配置',
+    }
+
+    function formatModelOptionLabel(entry) {
+      if (!entry || typeof entry.id !== 'string') return ''
+      const base = entry.label && entry.label !== entry.id
+        ? `${entry.label} (${entry.id})`
+        : entry.id
+      if (typeof entry.contextWindow === 'number' && Number.isFinite(entry.contextWindow) && entry.contextWindow >= 1000) {
+        return `${base} · ${Math.round(entry.contextWindow / 1000)}k`
+      }
+      return base
+    }
+
+    function buildModelSettingsPatch(draft) {
+      if (!draft) return { model: null, agyModel: null }
+      const primaryProvider = String(draft.primaryProvider || 'openai').trim() || 'openai'
+      if (primaryProvider === 'agy') {
+        const agyVal = String(draft.agyModel || '').trim() || null
+        return { model: null, agyModel: agyVal }
+      }
+      return {
+        model: String(draft.model || '').trim() || null,
+        agyModel: String(draft.agyModel || '').trim() || null,
+      }
+    }
+
+    function createModelCatalogController(options) {
+      const requestFn = (options && options.request) || apiRequest
+      const onChange = (options && options.onChange) || (() => {})
+      let state = { byProvider: {}, loadingByProvider: {} }
+      let generation = 0
+      let disposed = false
+      const epochs = Object.create(null)
+      const controllers = Object.create(null)
+
+      function emit(nextState) {
+        state = nextState
+        onChange(state)
+      }
+
+      function abortProvider(key) {
+        const ctrl = controllers[key]
+        if (ctrl) {
+          delete controllers[key]
+          try { ctrl.abort() } catch {}
+        }
+      }
+
+      function invalidateAll(clearCatalog) {
+        generation += 1
+        for (const key of Object.keys(controllers)) {
+          abortProvider(key)
+        }
+        for (const key of Object.keys(epochs)) {
+          epochs[key] = (epochs[key] || 0) + 1
+        }
+        if (disposed) return
+        emit({
+          byProvider: clearCatalog ? {} : { ...state.byProvider },
+          loadingByProvider: {},
+        })
+      }
+
+      async function loadProvider(providerKey, refresh) {
+        const key = String(providerKey || '').trim()
+        if (!key || disposed) return
+        abortProvider(key)
+        const gen = generation
+        const nextEpoch = (epochs[key] || 0) + 1
+        epochs[key] = nextEpoch
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        if (controller) controllers[key] = controller
+        emit({
+          byProvider: state.byProvider,
+          loadingByProvider: { ...state.loadingByProvider, [key]: true },
+        })
+        try {
+          const qs = `?provider=${encodeURIComponent(key)}${refresh ? '&refresh=1' : ''}`
+          const data = await requestFn(`/models${qs}`, controller ? { signal: controller.signal } : undefined)
+          if (disposed || gen !== generation || epochs[key] !== nextEpoch) return
+          const entry = Array.isArray(data && data.providers)
+            ? data.providers.find((item) => item && item.provider === key) || data.providers[0]
+            : null
+          if (entry) {
+            emit({
+              byProvider: { ...state.byProvider, [key]: entry },
+              loadingByProvider: { ...state.loadingByProvider, [key]: false },
+            })
+            return
+          }
+          emit({
+            byProvider: state.byProvider,
+            loadingByProvider: { ...state.loadingByProvider, [key]: false },
+          })
+        } catch (err) {
+          if (disposed || gen !== generation || epochs[key] !== nextEpoch || (controller && controller.signal.aborted)) {
+            return
+          }
+          const message = err instanceof Error ? err.message : String(err)
+          emit({
+            byProvider: {
+              ...state.byProvider,
+              [key]: {
+                ...(state.byProvider[key] || { provider: key, models: [] }),
+                ok: false,
+                error: message,
+              },
+            },
+            loadingByProvider: { ...state.loadingByProvider, [key]: false },
+          })
+        } finally {
+          if (controllers[key] === controller) {
+            delete controllers[key]
+          }
+        }
+      }
+
+      function loadAll(refresh, primaryKey) {
+        if (disposed) return
+        const keys = []
+        const primary = String(primaryKey || 'openai').trim() || 'openai'
+        keys.push(primary)
+        if (!keys.includes('agy')) keys.push('agy')
+        for (const key of keys) {
+          void loadProvider(key, Boolean(refresh))
+        }
+      }
+
+      function dispose() {
+        if (disposed) return
+        disposed = true
+        generation += 1
+        for (const key of Object.keys(controllers)) {
+          abortProvider(key)
+        }
+      }
+
+      return {
+        getState: () => state,
+        loadProvider,
+        loadAll,
+        invalidateAll,
+        dispose,
+      }
+    }
+
+    function ModelSelectorField(props) {
+      const models = props.catalogEntry && Array.isArray(props.catalogEntry.models)
+        ? props.catalogEntry.models
+        : []
+      const hasModels = models.length > 0
+      const currentValue = typeof props.value === 'string' ? props.value : ''
+      const trimmedValue = currentValue.trim()
+      const matchedModel = trimmedValue
+        ? models.find((item) => item && item.id === trimmedValue)
+        : null
+      const showCustomInput = !hasModels || Boolean(props.customMode) || (Boolean(trimmedValue) && !matchedModel)
+      const selectValue = !trimmedValue && !props.customMode
+        ? ''
+        : matchedModel && !props.customMode
+          ? matchedModel.id
+          : CUSTOM_MODEL_SENTINEL
+
+      let statusText = ''
+      if (props.loading) {
+        statusText = '拉取中…'
+      } else if (props.catalogEntry) {
+        if (props.catalogEntry.ok && hasModels) {
+          const src = MODEL_SOURCE_LABELS[props.catalogEntry.source] || props.catalogEntry.source
+          statusText = `${models.length} 个 · ${src}`
+        } else if (hasModels) {
+          statusText = `${models.length} 个（回退）`
+        } else if (props.catalogEntry.error) {
+          statusText = '拉取失败'
+        }
+      }
+
+      return h(
+        'div',
+        { className: 'dsub-field', 'data-testid': `dsub-model-field-${props.providerKey}` },
+        h(
+          'div',
+          { className: 'dsub-label-row' },
+          h('span', { className: 'dsub-label' }, props.label),
+          h(
+            'span',
+            { className: 'dsub-model-meta' },
+            statusText ? h('span', null, statusText) : null,
+            h(
+              'button',
+              {
+                className: 'dsub-btn dsub-btn-xs',
+                type: 'button',
+                disabled: Boolean(props.loading),
+                'data-testid': `dsub-model-refresh-${props.providerKey}`,
+                onClick: () => {
+                  if (typeof props.onRefresh === 'function') {
+                    props.onRefresh(props.providerKey, true)
+                  }
+                },
+              },
+              props.loading ? '拉取中…' : '刷新',
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dsub-model-stack' },
+          hasModels
+            ? h(
+                'select',
+                {
+                  className: 'dsub-select',
+                  value: selectValue,
+                  'data-testid': `dsub-model-select-${props.providerKey}`,
+                  onChange: (e) => {
+                    const picked = e.target.value
+                    if (picked === CUSTOM_MODEL_SENTINEL) {
+                      if (typeof props.onToggleCustomMode === 'function') props.onToggleCustomMode(true)
+                      return
+                    }
+                    if (typeof props.onToggleCustomMode === 'function') props.onToggleCustomMode(false)
+                    if (typeof props.onChange === 'function') props.onChange(picked)
+                  },
+                },
+                h('option', { value: '' }, props.defaultOptionLabel || '留空（沿用账号默认模型）'),
+                ...models.map((item) =>
+                  h('option', { key: item.id, value: item.id }, formatModelOptionLabel(item)),
+                ),
+                h('option', { value: CUSTOM_MODEL_SENTINEL }, '手动输入自定义模型 ID…'),
+              )
+            : null,
+          showCustomInput
+            ? h('input', {
+                className: 'dsub-input',
+                type: 'text',
+                placeholder: props.placeholder,
+                value: currentValue,
+                'data-testid': `dsub-model-input-${props.providerKey}`,
+                onChange: (e) => {
+                  if (hasModels && !props.customMode && typeof props.onToggleCustomMode === 'function') {
+                    props.onToggleCustomMode(true)
+                  }
+                  if (typeof props.onChange === 'function') props.onChange(e.target.value)
+                },
+              })
+            : null,
+          props.catalogEntry && !props.catalogEntry.ok && props.catalogEntry.error
+            ? h('div', { className: 'dsub-model-error' }, props.catalogEntry.error)
+            : null,
+        ),
+      )
+    }
+
     function SubconPanel(props) {
       ensureStyles()
       const isSummary = props && props.view === 'summary'
@@ -882,40 +1169,90 @@ window.__ModuleLoader__.load({
       const [saving, setSaving] = useState(false)
       const [saveNotice, setSaveNotice] = useState(null)
       const [checkingHealth, setCheckingHealth] = useState(false)
+      const [resettingFailover, setResettingFailover] = useState(false)
       const [cancellingIds, setCancellingIds] = useState({})
+      const [modelCatalogState, setModelCatalogState] = useState({ byProvider: {}, loadingByProvider: {} })
+      const modelCatalogByProvider = modelCatalogState.byProvider
+      const modelsLoadingByProvider = modelCatalogState.loadingByProvider
+      const [customModelInput, setCustomModelInput] = useState({ model: false, agyModel: false })
       const [nowMs, setNowMs] = useState(() => Date.now())
 
       const [previewTask, setPreviewTask] = useState('为订单模块补充取消订单接口，并补齐幂等性与非法状态单测')
       const [previewTaskType, setPreviewTaskType] = useState('engineering')
+      const [previewProvider, setPreviewProvider] = useState('auto')
       const [previewStructured, setPreviewStructured] = useState(false)
       const [previewLoading, setPreviewLoading] = useState(false)
       const [previewError, setPreviewError] = useState(null)
       const [previewData, setPreviewData] = useState(null)
 
       const mountedRef = useRef(true)
+      const initialModelsLoadedRef = useRef(false)
+      const modelCatalogControllerRef = useRef(null)
+      if (!modelCatalogControllerRef.current) {
+        modelCatalogControllerRef.current = createModelCatalogController({
+          request: apiRequest,
+          onChange: (nextState) => {
+            if (mountedRef.current) {
+              setModelCatalogState(nextState)
+            }
+          },
+        })
+      }
+
       useEffect(() => {
         mountedRef.current = true
         return () => {
           mountedRef.current = false
+          if (modelCatalogControllerRef.current) {
+            modelCatalogControllerRef.current.dispose()
+          }
         }
       }, [])
 
+      const loadProviderModels = useCallback((providerKey, refresh) => {
+        if (modelCatalogControllerRef.current) {
+          void modelCatalogControllerRef.current.loadProvider(providerKey, Boolean(refresh))
+        }
+      }, [])
+
+      const loadAllModels = useCallback((refresh, primaryKey) => {
+        if (modelCatalogControllerRef.current) {
+          modelCatalogControllerRef.current.loadAll(Boolean(refresh), primaryKey)
+        }
+      }, [])
+
+      const reloadModelsAfterSettingsChange = useCallback((settings) => {
+        const nextPrimary = (settings && settings.slots && settings.slots.primary) || 'openai'
+        if (modelCatalogControllerRef.current) {
+          modelCatalogControllerRef.current.invalidateAll(true)
+          if (!isSummary) {
+            modelCatalogControllerRef.current.loadAll(false, nextPrimary)
+          }
+        }
+      }, [isSummary])
+
       const syncDraftFromSettings = useCallback((settings) => {
         if (!settings) return
+        const primaryProvider = (settings.slots && settings.slots.primary) || 'openai'
         setDraft({
-          defaultSandbox: settings.defaultSandbox || 'workspace-write',
+          primaryProvider,
+          defaultSandbox: settings.defaultSandbox || 'danger-full-access',
           defaultReviewSandbox: settings.defaultReviewSandbox || 'read-only',
           isolationMode: settings.isolationMode !== false,
-          defaultEphemeral: settings.defaultEphemeral !== false,
+          defaultEphemeral: Boolean(settings.defaultEphemeral),
           defaultStructuredOutput: Boolean(settings.defaultStructuredOutput),
           includeCompletionGuidelines: settings.includeCompletionGuidelines !== false,
           neutralizeFraming: settings.neutralizeFraming !== false,
           defaultNetworkAccess: settings.defaultNetworkAccess !== false,
           defaultWebSearch: settings.defaultWebSearch || 'live',
-          workMode: settings.workMode || 'primary_only',
+          workMode: settings.workMode || 'load_balance',
+          loadBalanceStrategy: settings.loadBalanceStrategy || 'least_busy',
+          failoverEnabled: settings.failoverEnabled !== false,
+          failoverCooldownSec: Number(settings.failoverCooldownSec ?? 120),
           hybridStrategy: settings.hybridStrategy || 'balanced',
           hasSecondarySlot: Boolean(settings.hasSecondarySlot),
-          model: settings.model || '',
+          model: primaryProvider === 'agy' ? '' : (settings.model || ''),
+          agyModel: settings.agyModel || (primaryProvider === 'agy' ? (settings.model || '') : ''),
           seniorEffort: settings.seniorEffort || 'high',
           juniorEffort: settings.juniorEffort || 'medium',
           firstEventTimeoutSec: Number(settings.firstEventTimeoutSec ?? 150),
@@ -940,6 +1277,13 @@ window.__ModuleLoader__.load({
           if (!keepDraft) {
             syncDraftFromSettings(data.settings)
           }
+          if (!isSummary && !initialModelsLoadedRef.current) {
+            initialModelsLoadedRef.current = true
+            const primaryKey = data.settings && data.settings.slots && data.settings.slots.primary
+              ? data.settings.slots.primary
+              : 'openai'
+            loadAllModels(false, primaryKey)
+          }
           setStatusError(null)
         } catch (err) {
           if (!mountedRef.current) return
@@ -947,7 +1291,7 @@ window.__ModuleLoader__.load({
         } finally {
           if (mountedRef.current) setLoading(false)
         }
-      }, [syncDraftFromSettings])
+      }, [isSummary, loadAllModels, syncDraftFromSettings])
 
       useEffect(() => {
         void loadStatus(false)
@@ -975,8 +1319,17 @@ window.__ModuleLoader__.load({
         if (statusError) {
           return h('span', { className: 'dsub-summary' }, `Codex 外包插件（状态暂不可用：${statusError}）`)
         }
-        const okText = health && health.ok ? `Codex 就绪 (${health.codexVersion || 'CLI'})` : 'Codex 未就绪'
-        const modeText = draft ? `${draft.defaultSandbox} · ${draft.isolationMode ? '隔离' : '用户配置'}` : ''
+        const readyNames = []
+        if (health && health.codexFound && health.codexVersion) readyNames.push('Codex')
+        else if (health && health.codexFound) readyNames.push('Codex')
+        if (health && health.agyFound) readyNames.push('AGY')
+        const okText = health && health.ok
+          ? `${readyNames.length > 0 ? readyNames.join(' + ') : 'Codex'} 就绪`
+          : '外包后端未就绪'
+        const workModeShort = draft
+          ? ({ load_balance: '负载均衡', primary_only: '仅 Codex', secondary_only: '仅 AGY', hybrid: '双槽分层' }[draft.workMode] || draft.workMode)
+          : ''
+        const modeText = draft ? `${workModeShort} · ${draft.defaultSandbox}` : ''
         const runText = hasRunningTask
           ? ` · ${runningRuns.length} 个任务执行中${runningRuns[0] && runningRuns[0].phaseText ? `（${runningRuns[0].phaseText}）` : ''}`
           : ''
@@ -998,6 +1351,21 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const handleResetFailover = async () => {
+        setResettingFailover(true)
+        try {
+          const data = await apiRequest('/failover/reset', { method: 'POST', body: {} })
+          if (mountedRef.current) {
+            setHealth(data.health || null)
+            setStatusError(null)
+          }
+        } catch (err) {
+          if (mountedRef.current) setStatusError(err instanceof Error ? err.message : String(err))
+        } finally {
+          if (mountedRef.current) setResettingFailover(false)
+        }
+      }
+
       const handleSave = async () => {
         if (!draft) return
         setSaving(true)
@@ -1014,8 +1382,11 @@ window.__ModuleLoader__.load({
             defaultNetworkAccess: draft.defaultNetworkAccess,
             defaultWebSearch: draft.defaultWebSearch,
             workMode: draft.workMode,
+            loadBalanceStrategy: draft.loadBalanceStrategy,
+            failoverEnabled: draft.failoverEnabled,
+            failoverCooldownSec: Number(draft.failoverCooldownSec),
             hybridStrategy: draft.hybridStrategy,
-            model: draft.model.trim() || null,
+            ...buildModelSettingsPatch(draft),
             seniorEffort: draft.seniorEffort,
             juniorEffort: draft.juniorEffort,
             firstEventTimeoutSec: Number(draft.firstEventTimeoutSec),
@@ -1030,6 +1401,8 @@ window.__ModuleLoader__.load({
           if (mountedRef.current) {
             setHealth(data.health || null)
             syncDraftFromSettings(data.settings)
+            setCustomModelInput({ model: false, agyModel: false })
+            reloadModelsAfterSettingsChange(data.settings)
             setSaveNotice({ ok: true, text: '已保存并实时生效（无需重启 DeepSeek Harness）。' })
           }
         } catch (err) {
@@ -1052,6 +1425,8 @@ window.__ModuleLoader__.load({
           if (mountedRef.current) {
             setHealth(data.health || null)
             syncDraftFromSettings(data.settings)
+            setCustomModelInput({ model: false, agyModel: false })
+            reloadModelsAfterSettingsChange(data.settings)
             setSaveNotice({ ok: true, text: '已恢复插件默认配置并立即生效。' })
           }
         } catch (err) {
@@ -1072,6 +1447,7 @@ window.__ModuleLoader__.load({
             body: {
               task: previewTask,
               taskType: previewTaskType,
+              ...(previewProvider && previewProvider !== 'auto' ? { provider: previewProvider } : {}),
               structuredOutput: previewStructured,
               acceptanceCriteria: ['不留 TODO 或占位实现', '变更附带必要验证'],
               verificationCommands: ['npm test'],
@@ -1125,6 +1501,10 @@ window.__ModuleLoader__.load({
       }
 
       const effortOptions = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+      const healthProviders = Array.isArray(health && health.providers) ? health.providers : []
+      const hasCoolingOrFailed = healthProviders.some(
+        (p) => p && ((p.cooldownRemainingSec && p.cooldownRemainingSec > 0) || (p.consecutiveFailures && p.consecutiveFailures > 0)),
+      )
 
       return h(
         'div',
@@ -1140,16 +1520,23 @@ window.__ModuleLoader__.load({
             h(
               'div',
               null,
-              h('h3', { className: 'dsub-title' }, 'Codex 子任务外包控制台（dsh-subcon）'),
+              h('h3', { className: 'dsub-title' }, 'Codex / AGY 子任务外包控制台（dsh-subcon）'),
               h(
                 'p',
                 { className: 'dsub-subtitle' },
-                '将 DeepSeek Harness 子任务自动包装为干净的常规用户请求，通过零侵入的本机 codex exec 外包执行。',
+                '支持本机 Codex 与 AGY（Antigravity CLI）负载均衡与自动故障转移，将 DeepSeek Harness 子任务包装为干净的常规用户请求外包执行。',
               ),
             ),
             h(
               'div',
               { className: 'dsub-actions' },
+              hasCoolingOrFailed
+                ? h(
+                    'button',
+                    { className: 'dsub-btn', type: 'button', disabled: resettingFailover, onClick: handleResetFailover },
+                    resettingFailover ? '重置中…' : '重置熔断冷却',
+                  )
+                : null,
               h(
                 'button',
                 { className: 'dsub-btn', type: 'button', disabled: checkingHealth, onClick: handleCheckHealth },
@@ -1171,11 +1558,30 @@ window.__ModuleLoader__.load({
                 { className: 'dsub-badges' },
                 h(
                   'span',
-                  { className: `dsub-badge ${health.ok ? 'dsub-badge-ok' : 'dsub-badge-err'}` },
+                  { className: `dsub-badge ${health.codexFound ? 'dsub-badge-ok' : 'dsub-badge-err'}` },
                   h('span', { className: 'dsub-dot' }),
-                  health.ok ? `Codex 就绪 · ${health.codexVersion || 'CLI'}` : 'Codex 未就绪',
+                  health.codexFound ? `Codex 就绪 · ${health.codexVersion || 'CLI'}` : 'Codex 未就绪',
+                ),
+                h(
+                  'span',
+                  { className: `dsub-badge ${health.agyFound ? 'dsub-badge-ok' : 'dsub-badge-err'}` },
+                  h('span', { className: 'dsub-dot' }),
+                  health.agyFound ? `AGY 就绪 · ${health.agyVersion || 'CLI'}` : 'AGY 未就绪',
                 ),
                 health.codexPath ? h('span', { className: 'dsub-badge dsub-mono' }, health.codexPath) : null,
+                health.agyPath ? h('span', { className: 'dsub-badge dsub-mono' }, health.agyPath) : null,
+                ...healthProviders.map((p) => {
+                  const cooling = p.cooldownRemainingSec && p.cooldownRemainingSec > 0
+                  const parts = [p.key]
+                  if (cooling) parts.push(`冷却 ${p.cooldownRemainingSec}s`)
+                  else parts.push(p.ready ? '健康' : '未就绪')
+                  if (p.inFlight > 0) parts.push(`运行 ${p.inFlight}`)
+                  if (p.totalSuccess > 0 || p.totalFailures > 0) {
+                    parts.push(`成功 ${p.totalSuccess || 0}/失败 ${p.totalFailures || 0}`)
+                  }
+                  const cls = cooling ? 'dsub-badge dsub-badge-warn' : p.ready ? 'dsub-badge' : 'dsub-badge dsub-badge-err'
+                  return h('span', { key: `prov-${p.key}`, className: cls }, parts.join(' · '))
+                }),
                 h(
                   'span',
                   { className: 'dsub-badge' },
@@ -1188,7 +1594,7 @@ window.__ModuleLoader__.load({
                 ),
               )
             : loading
-              ? h('div', { className: 'dsub-notice' }, '正在探测本机 Codex CLI 与插件运行状态…')
+              ? h('div', { className: 'dsub-notice' }, '正在探测本机 Codex / AGY CLI 与插件运行状态…')
               : null,
           health && health.hint ? h('div', { className: 'dsub-notice' }, health.hint) : null,
         ),
@@ -1263,6 +1669,7 @@ window.__ModuleLoader__.load({
                   const routeLabel = item.route
                     ? [item.route.model || item.route.provider, item.route.tier].filter(Boolean).join(' · ')
                     : null
+                  const failoverLabel = formatFailoverTrail(item)
                   const usageLabel = formatUsageSummary(item.usage)
                   const activities = Array.isArray(item.recentActivities) ? item.recentActivities : []
                   const isCancelling = Boolean(cancellingIds[item.runId])
@@ -1289,6 +1696,7 @@ window.__ModuleLoader__.load({
                         !isRunning ? statusBadge(item.status) : null,
                         h('span', { className: 'dsub-badge' }, `${item.channel}:${item.operation}`),
                         routeLabel ? h('span', { className: 'dsub-badge dsub-mono' }, routeLabel) : null,
+                        failoverLabel ? h('span', { className: 'dsub-badge dsub-badge-warn' }, failoverLabel) : null,
                       ),
                     ),
                     renderStepsChecklist(steps),
@@ -1387,6 +1795,18 @@ window.__ModuleLoader__.load({
                   { className: 'dsub-actions' },
                   h(
                     'button',
+                    {
+                      className: 'dsub-btn',
+                      type: 'button',
+                      disabled: Boolean(modelsLoadingByProvider[draft.primaryProvider || 'openai'] || modelsLoadingByProvider.agy),
+                      onClick: () => loadAllModels(true, draft.primaryProvider || 'openai'),
+                    },
+                    modelsLoadingByProvider[draft.primaryProvider || 'openai'] || modelsLoadingByProvider.agy
+                      ? '拉取模型中…'
+                      : '刷新模型列表',
+                  ),
+                  h(
+                    'button',
                     { className: 'dsub-btn', type: 'button', disabled: saving, onClick: handleReset },
                     '恢复默认',
                   ),
@@ -1413,6 +1833,50 @@ window.__ModuleLoader__.load({
                 h(
                   'label',
                   { className: 'dsub-field' },
+                  h('span', { className: 'dsub-label' }, '调度模式（workMode）'),
+                  h(
+                    'select',
+                    {
+                      className: 'dsub-select',
+                      value: draft.workMode,
+                      onChange: (e) => updateField('workMode', e.target.value),
+                    },
+                    h('option', { value: 'load_balance' }, 'load_balance（Codex + AGY 负载均衡）'),
+                    h('option', { value: 'primary_only' }, 'primary_only（主槽 Codex 优先）'),
+                    h('option', { value: 'secondary_only' }, 'secondary_only（副槽 AGY 优先）'),
+                    h('option', { value: 'hybrid' }, 'hybrid（主重副轻分层协作）'),
+                  ),
+                ),
+                h(
+                  'label',
+                  { className: 'dsub-field' },
+                  h('span', { className: 'dsub-label' }, '负载均衡策略'),
+                  h(
+                    'select',
+                    {
+                      className: 'dsub-select',
+                      value: draft.loadBalanceStrategy,
+                      onChange: (e) => updateField('loadBalanceStrategy', e.target.value),
+                    },
+                    h('option', { value: 'least_busy' }, 'least_busy（最少并发优先，空闲轮询）'),
+                    h('option', { value: 'round_robin' }, 'round_robin（轮询分配）'),
+                  ),
+                ),
+                h(
+                  'label',
+                  { className: 'dsub-field' },
+                  h('span', { className: 'dsub-label' }, '故障冷却时长（秒，0 禁用）'),
+                  h('input', {
+                    className: 'dsub-input',
+                    type: 'number',
+                    min: 0,
+                    value: draft.failoverCooldownSec,
+                    onChange: (e) => updateField('failoverCooldownSec', Number(e.target.value)),
+                  }),
+                ),
+                h(
+                  'label',
+                  { className: 'dsub-field' },
                   h('span', { className: 'dsub-label' }, '默认执行沙箱'),
                   h(
                     'select',
@@ -1421,9 +1885,9 @@ window.__ModuleLoader__.load({
                       value: draft.defaultSandbox,
                       onChange: (e) => updateField('defaultSandbox', e.target.value),
                     },
-                    h('option', { value: 'workspace-write' }, 'workspace-write（工作区可写 · 推荐）'),
-                    h('option', { value: 'read-only' }, 'read-only（只读）'),
                     h('option', { value: 'danger-full-access' }, 'danger-full-access（完全放开）'),
+                    h('option', { value: 'workspace-write' }, 'workspace-write（工作区可写）'),
+                    h('option', { value: 'read-only' }, 'read-only（只读）'),
                   ),
                 ),
                 h(
@@ -1442,18 +1906,36 @@ window.__ModuleLoader__.load({
                     h('option', { value: 'danger-full-access' }, 'danger-full-access'),
                   ),
                 ),
-                h(
-                  'label',
-                  { className: 'dsub-field' },
-                  h('span', { className: 'dsub-label' }, '固定主槽模型（留空沿用 Codex 默认）'),
-                  h('input', {
-                    className: 'dsub-input',
-                    type: 'text',
-                    placeholder: '留空使用账号默认模型',
-                    value: draft.model,
-                    onChange: (e) => updateField('model', e.target.value),
-                  }),
-                ),
+                (draft.primaryProvider || 'openai') !== 'agy'
+                  ? h(ModelSelectorField, {
+                      providerKey: draft.primaryProvider || 'openai',
+                      label: '固定主槽模型（留空沿用 Codex 默认）',
+                      defaultOptionLabel: '留空（沿用 Codex 默认模型）',
+                      placeholder: '留空使用账号默认模型',
+                      value: draft.model,
+                      catalogEntry: modelCatalogByProvider[draft.primaryProvider || 'openai'] || null,
+                      loading: Boolean(modelsLoadingByProvider[draft.primaryProvider || 'openai']),
+                      customMode: Boolean(customModelInput.model),
+                      onToggleCustomMode: (next) => setCustomModelInput((prev) => ({ ...prev, model: Boolean(next) })),
+                      onChange: (val) => updateField('model', val),
+                      onRefresh: loadProviderModels,
+                    })
+                  : null,
+                h(ModelSelectorField, {
+                  providerKey: 'agy',
+                  label: (draft.primaryProvider || 'openai') === 'agy'
+                    ? '固定 AGY 模型（主槽，留空沿用 AGY 默认）'
+                    : '固定 AGY 模型（留空沿用 AGY 默认）',
+                  defaultOptionLabel: '留空（沿用 AGY 默认模型）',
+                  placeholder: '留空使用 AGY 默认模型（如 gemini-4-neon-high）',
+                  value: draft.agyModel,
+                  catalogEntry: modelCatalogByProvider.agy || null,
+                  loading: Boolean(modelsLoadingByProvider.agy),
+                  customMode: Boolean(customModelInput.agyModel),
+                  onToggleCustomMode: (next) => setCustomModelInput((prev) => ({ ...prev, agyModel: Boolean(next) })),
+                  onChange: (val) => updateField('agyModel', val),
+                  onRefresh: loadProviderModels,
+                }),
                 h(
                   'label',
                   { className: 'dsub-field' },
@@ -1543,6 +2025,21 @@ window.__ModuleLoader__.load({
                   { className: 'dsub-switch' },
                   h('input', {
                     type: 'checkbox',
+                    checked: draft.failoverEnabled,
+                    onChange: (e) => updateField('failoverEnabled', e.target.checked),
+                  }),
+                  h(
+                    'div',
+                    null,
+                    h('div', { className: 'dsub-switch-title' }, '自动故障转移（Codex ⇄ AGY）'),
+                    h('div', { className: 'dsub-switch-desc' }, '任一后端遇限额、认证失败、超时或异常时自动切换到另一可用后端并进入冷却。'),
+                  ),
+                ),
+                h(
+                  'label',
+                  { className: 'dsub-switch' },
+                  h('input', {
+                    type: 'checkbox',
                     checked: draft.isolationMode,
                     onChange: (e) => updateField('isolationMode', e.target.checked),
                   }),
@@ -1565,7 +2062,7 @@ window.__ModuleLoader__.load({
                     'div',
                     null,
                     h('div', { className: 'dsub-switch-title' }, '临时会话（--ephemeral）'),
-                    h('div', { className: 'dsub-switch-desc' }, '默认不写入本机 Codex 历史列表，单次工具调用仍可按需覆盖。'),
+                    h('div', { className: 'dsub-switch-desc' }, '开启后不写入本机 Codex 历史列表，单次工具调用仍可按需覆盖。'),
                   ),
                 ),
                 h(
@@ -1653,6 +2150,18 @@ window.__ModuleLoader__.load({
                 {
                   className: 'dsub-select',
                   style: { width: 'auto' },
+                  value: previewProvider,
+                  onChange: (e) => setPreviewProvider(e.target.value),
+                },
+                h('option', { value: 'auto' }, 'auto（按调度策略）'),
+                h('option', { value: 'openai' }, 'openai（Codex）'),
+                h('option', { value: 'agy' }, 'agy（Antigravity CLI）'),
+              ),
+              h(
+                'select',
+                {
+                  className: 'dsub-select',
+                  style: { width: 'auto' },
                   value: previewTaskType,
                   onChange: (e) => setPreviewTaskType(e.target.value),
                 },
@@ -1694,7 +2203,13 @@ window.__ModuleLoader__.load({
             ? h(
                 'div',
                 { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-                h('div', { className: 'dsub-label' }, '实际生成的 codex exec 命令行（已脱敏）'),
+                h(
+                  'div',
+                  { className: 'dsub-label' },
+                  previewData.route && previewData.route.provider === 'agy'
+                    ? '实际生成的 agy 命令行（已脱敏）'
+                    : '实际生成的 codex exec 命令行（已脱敏）',
+                ),
                 h('pre', { className: 'dsub-pre' }, (previewData.argv || []).join(' ')),
                 h('div', { className: 'dsub-label' }, '包装后的常规请求正文（stdin）'),
                 h('pre', { className: 'dsub-pre' }, previewData.prompt || ''),
@@ -2038,8 +2553,8 @@ window.__ModuleLoader__.load({
       const runningCount = runningRuns.length
       const firstRunning = runningRuns[0]
       const titleText = runningCount > 0
-        ? `Codex 外包执行中 (${runningCount})${firstRunning && firstRunning.phaseText ? `：${firstRunning.phaseText}` : ''}`
-        : 'Codex 外包'
+        ? `${getRunBackendLabel(firstRunning)} 外包执行中 (${runningCount})${firstRunning && firstRunning.phaseText ? `：${firstRunning.phaseText}` : ''}`
+        : 'Codex / AGY 外包'
 
       return h(
         'span',
@@ -2183,6 +2698,10 @@ window.__ModuleLoader__.load({
     exports.SubconSidebarIcon = SubconSidebarIcon
     exports.SubconToolCallView = SubconToolCallView
     exports.SubconConversationDock = SubconConversationDock
+    exports.ModelSelectorField = ModelSelectorField
+    exports.formatModelOptionLabel = formatModelOptionLabel
+    exports.buildModelSettingsPatch = buildModelSettingsPatch
+    exports.createModelCatalogController = createModelCatalogController
     exports.createRunsStore = createRunsStore
     exports.deriveRunSteps = deriveRunSteps
     exports.formatChineseDuration = formatChineseDuration

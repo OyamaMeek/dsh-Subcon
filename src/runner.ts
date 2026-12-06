@@ -3,6 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import os from 'node:os'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { buildAgyExecArgv, buildAgyResumeArgv, buildAgyReviewArgv, encodeAgyStreamInput, resolveAgyCommand } from './agy-cli.ts'
+import { defaultLoadBalancer, type SubconLoadBalancer } from './balancer.ts'
 import {
   buildCommonConfigArgs,
   buildExecArgv,
@@ -18,13 +20,18 @@ import {
   REVIEW_SCHEMA_PATH,
   validateCwd,
   validateImagePaths,
+  type ResolvedCodexBinary,
 } from './codex-cli.ts'
-import { resolveDispatchRoute, VALID_REVIEW_MODES, VALID_SANDBOXES, VALID_TASK_TYPES } from './config.ts'
+import {
+  findProviderByModel, getProviderDisplayName, resolveDispatchRoute,
+  VALID_REVIEW_MODES, VALID_SANDBOXES, VALID_TASK_TYPES, VALID_WEB_SEARCH,
+} from './config.ts'
 import {
   classifyCodexError,
   decodeAgentText,
-  isValidCodexEvent,
+  isValidStreamEvent,
   JsonlStreamAggregator,
+  type DecodedAgentText,
 } from './jsonl.ts'
 import {
   packageResumePrompt,
@@ -32,20 +39,23 @@ import {
   packageStructuredReviewPrompt,
   packageSubcontractPrompt,
 } from './packager.ts'
-import { collectProgressSecrets, collectSecrets, redactRawText, redactText, redactValue } from './redaction.ts'
+import { collectProgressSecrets, collectSecrets, redactRawText, redactValue, redactValueInspect } from './redaction.ts'
 import { validateAgainstJsonSchema } from './schema-validator.ts'
 import type {
   CodexDryRunResult,
   CodexExecutionResult,
   CodexHealthResult,
   CodexRunResponse,
+  FailoverAttempt,
   ResolvedPluginConfig,
   ResolvedRoute,
   ResumeRequest,
   ReviewMode,
   ReviewRequest,
+  RouteRequestOverrides,
   RunProgressUpdate,
   SandboxMode,
+  StreamProtocol,
   SubcontractRequest,
   TaskType,
   TimeoutReason,
@@ -61,6 +71,10 @@ export interface RunningExecutionHandle {
   readonly result: Promise<CodexExecutionResult>
   readonly route: CodexExecutionResult['route']
   cancel(): Promise<void>
+}
+
+export interface ExecutionOptions {
+  readonly balancer?: SubconLoadBalancer
 }
 
 export interface KillProcessTreeOptions {
@@ -83,12 +97,12 @@ function resolveOptionalNonNeg(value: number | undefined, fallback: number, fiel
   return value
 }
 
-function makeRouteView(route: ResolvedRoute): CodexExecutionResult['route'] {
+function makeRouteView(route: ResolvedRoute, secrets: readonly string[]): CodexExecutionResult['route'] {
   return {
     slot: route.slot,
-    provider: route.providerKey,
+    provider: redactRawText(route.providerKey, secrets),
     tier: route.tier,
-    model: route.model ?? null,
+    model: route.model ? redactRawText(route.model, secrets) : null,
     effort: route.effort ?? null,
   }
 }
@@ -227,8 +241,10 @@ function appendBoundedStderr(
 interface SubprocessRunParams {
   readonly operation: 'subcontract' | 'resume' | 'review'
   readonly argv: readonly string[]
+  readonly protocol: StreamProtocol
   readonly cwd: string
   readonly stdinText: string | null
+  readonly dryRunPrompt: string | null
   readonly outputFile?: string
   readonly cleanupDir?: string
   readonly parseStructured: boolean
@@ -245,10 +261,41 @@ interface SubprocessRunParams {
   readonly onProgress?: (update: RunProgressUpdate) => void
 }
 
-function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function decodeAgyResult(
+  event: Record<string, unknown>,
+  secrets: readonly string[],
+  parseStructured: boolean,
+): DecodedAgentText | undefined {
+  const result = isRecord(event.result) ? event.result : event
+  if (isRecord(result.structured_output)) {
+    const inspected = redactValueInspect(result.structured_output, secrets)
+    return {
+      text: JSON.stringify(inspected.value),
+      structured: inspected.redactedKey ? null : inspected.value,
+      secretKeyBlocked: inspected.redactedKey,
+    }
+  }
+  if (typeof result.structured_output === 'string') {
+    const decoded = decodeAgentText(result.structured_output, secrets, true)
+    if (decoded.structured || decoded.secretKeyBlocked || typeof result.response !== 'string') return decoded
+  }
+  if (typeof result.response === 'string') return decodeAgentText(result.response, secrets, parseStructured)
+  return undefined
+}
+
+function emitProgress(onProgress: SubprocessRunParams['onProgress'], update: RunProgressUpdate): void {
+  try { onProgress?.(update) } catch {}
+}
+
+function runSingleAttempt(params: SubprocessRunParams): RunningExecutionHandle {
   const {
     operation,
     argv,
+    protocol,
     cwd,
     stdinText,
     outputFile,
@@ -268,7 +315,8 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
   } = params
 
   const secrets = collectSecrets(config)
-  const routeView = makeRouteView(route)
+  const routeView = makeRouteView(route, secrets)
+  const providerLabel = redactRawText(getProviderDisplayName(route.provider), secrets)
 
   const cleanupTmp = () => {
     if (!cleanupDir) return
@@ -298,7 +346,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
       ephemeral,
       errorType: 'cancelled',
       fallbackRecommended: false,
-      hint: 'Codex 外包任务在启动前已取消。',
+      hint: `${providerLabel} 外包任务在启动前已取消。`,
     }
     return {
       result: Promise.resolve(abortedResult),
@@ -352,7 +400,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
     let validEventsSeen = 0
     let settled = false
 
-    const aggregator = new JsonlStreamAggregator(collectProgressSecrets(config, secrets))
+    const aggregator = new JsonlStreamAggregator(collectProgressSecrets(config, secrets), protocol)
     let rawStdoutTail = ''
     let stdoutBuffer = ''
     let discardStdoutLine = false
@@ -379,7 +427,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
         ephemeral,
         errorType: 'execution_error',
         fallbackRecommended: true,
-        hint: '未能构建有效的 codex 启动命令。',
+        hint: `未能构建有效的 ${providerLabel} 启动命令。`,
       })
       return
     }
@@ -420,7 +468,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
         }
       }
 
-      if (!finalOutput && rawStdoutTail.trim()) {
+      if (protocol === 'codex' && !finalOutput && rawStdoutTail.trim()) {
         const decoded = decodeAgentText(rawStdoutTail, secrets, parseStructured)
         finalOutput = decoded.text
         if (!finalStructured) {
@@ -449,7 +497,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
           ephemeral,
           errorType: 'execution_error',
           fallbackRecommended: true,
-          hint: redactText(`启动 Codex 进程失败：${spawnError.message}`, secrets),
+          hint: redactRawText(`启动 ${providerLabel} 进程失败：${spawnError.message}`, secrets),
           ...(safeStderr ? { stderrTail: safeStderr.slice(-STDERR_TAIL_LIMIT) } : {}),
         })
         return
@@ -459,10 +507,10 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
       const cancelled = terminationState?.kind === 'cancelled'
       const timeoutReason = terminationState?.kind === 'timeout' ? terminationState.reason : undefined
       const finalIdleSec = terminationState?.kind === 'timeout' ? terminationState.idleSec : undefined
-      const processOk = !timedOut && !cancelled && exitCode === 0
+      const processOk = !timedOut && !cancelled && exitCode === 0 && !parsed.resultFailed
 
       if (processOk) {
-        if (parseStructured) {
+        if (parseStructured || secretKeyBlocked) {
           if (secretKeyBlocked) {
             resolve({
               ok: false,
@@ -481,7 +529,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
               ephemeral,
               errorType: 'execution_error',
               fallbackRecommended: false,
-              hint: 'Codex 返回的 JSON 对象属性名命中了已配置的敏感凭据，为避免脱蔽破坏 Schema 结构，已拒绝发布该结构化输出。',
+              hint: `${providerLabel} 返回的 JSON 对象属性名命中了已配置的敏感凭据，已拒绝发布该结构化输出。`,
             })
             return
           }
@@ -495,7 +543,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
               elapsedSec,
               sessionId: parsed.sessionId,
               output: redactRawText(finalOutput, secrets).slice(-RAW_OUTPUT_LIMIT),
-              schemaWarning: 'Codex 回复未能解析为严格 JSON 对象。',
+              schemaWarning: `${providerLabel} 回复未能解析为严格 JSON 对象。`,
               usage: parsed.usage,
               eventCount: parsed.eventCount,
               commandsTotal: parsed.commandsTotal,
@@ -505,7 +553,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
               ephemeral,
               errorType: 'execution_error',
               fallbackRecommended: true,
-              hint: '本次请求要求结构化 JSON 输出，但 Codex 最终回复无法解析为合法 JSON 对象。',
+              hint: `本次请求要求结构化 JSON 输出，但 ${providerLabel} 最终回复无法解析为合法 JSON 对象。`,
             })
             return
           }
@@ -521,7 +569,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
                 elapsedSec,
                 sessionId: parsed.sessionId,
                 output: redactRawText(finalOutput, secrets).slice(-RAW_OUTPUT_LIMIT),
-                schemaWarning: `结构化输出未通过 Schema 校验：${validation.errors.join('; ')}`,
+                schemaWarning: redactRawText(`结构化输出未通过 Schema 校验：${validation.errors.join('; ')}`, secrets),
                 usage: parsed.usage,
                 eventCount: parsed.eventCount,
                 commandsTotal: parsed.commandsTotal,
@@ -531,7 +579,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
                 ephemeral,
                 errorType: 'execution_error',
                 fallbackRecommended: true,
-                hint: `Codex 返回的 JSON 未满足声明的 Schema 契约：${validation.errors.join('; ')}`,
+                hint: redactRawText(`${providerLabel} 返回的 JSON 未满足声明的 Schema 契约：${validation.errors.join('; ')}`, secrets),
               })
               return
             }
@@ -560,7 +608,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
 
       const classified = classifyCodexError({
         exitCode,
-        stderrText: safeStderr,
+        stderrText: protocol === 'agy' ? `${safeStderr}\n${rawStdoutTail}` : safeStderr,
         eventErrors: parsed.errors,
         timedOut,
         cancelled,
@@ -569,6 +617,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
         idleTimeoutSec,
         elapsedSec,
         firstEventTimeoutSec,
+        providerLabel,
       })
 
       resolve({
@@ -589,7 +638,7 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
         ephemeral,
         errorType: classified.errorType,
         ...(timedOut ? { timeoutReason, idleSec: finalIdleSec } : {}),
-        fallbackRecommended: classified.fallbackRecommended,
+        fallbackRecommended: !secretKeyBlocked && classified.fallbackRecommended,
         hint: classified.hint,
         ...(parsed.errors.length > 0 ? { eventErrors: parsed.errors } : {}),
         ...(safeStderr ? { stderrTail: safeStderr.slice(-STDERR_TAIL_LIMIT) } : {}),
@@ -615,44 +664,30 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
       if (trimmed.startsWith('{')) {
         try {
           const parsed = JSON.parse(trimmed) as unknown
-          if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-            evt = parsed as Record<string, unknown>
-          }
+          if (isRecord(parsed)) evt = parsed
         } catch {
           evt = null
         }
       }
 
       lastActivityMs = performance.now()
-      if (evt && isValidCodexEvent(evt)) {
+      if (evt && isValidStreamEvent(evt, protocol)) {
         validEventsSeen += 1
-        let decodedAgent
-        const item = evt.item
-        if (
-          typeof item === 'object'
-          && item !== null
-          && !Array.isArray(item)
-          && String((item as Record<string, unknown>).type ?? '').toLowerCase() === 'agent_message'
-          && typeof (item as Record<string, unknown>).text === 'string'
-        ) {
-          decodedAgent = decodeAgentText(
-            String((item as Record<string, unknown>).text),
-            secrets,
-            parseStructured,
-          )
-          evt = {
-            ...evt,
-            item: {
-              ...(item as Record<string, unknown>),
-              text: decodedAgent.text,
-            },
+        let update: RunProgressUpdate
+        if (protocol === 'agy') {
+          const decoded = String(evt.event).trim().toLowerCase() === 'result'
+            ? decodeAgyResult(evt, secrets, parseStructured) : undefined
+          update = aggregator.ingest(evt, decoded, secrets)
+        } else {
+          const item = evt.item
+          let decoded: DecodedAgentText | undefined
+          if (isRecord(item) && String(item.type ?? '').toLowerCase() === 'agent_message' && typeof item.text === 'string') {
+            decoded = decodeAgentText(item.text, secrets, parseStructured)
+            evt = { ...evt, item: { ...item, text: decoded.text } }
           }
+          update = aggregator.ingest(redactValue(evt, secrets), decoded)
         }
-        const safeEvt = redactValue(evt, secrets)
-        const update = aggregator.ingest(safeEvt, decodedAgent)
-        if (onProgress) {
-          try { onProgress(update) } catch {}
-        }
+        emitProgress(onProgress, update)
       } else {
         const safeLine = redactRawText(line, secrets)
         rawStdoutTail = `${rawStdoutTail}${safeLine}\n`.slice(-RAW_OUTPUT_LIMIT)
@@ -722,7 +757,11 @@ function runCodexSubprocess(params: SubprocessRunParams): RunningExecutionHandle
         handleStdoutLine(stdoutBuffer)
         stdoutBuffer = ''
       }
-      finalize(code ?? -1)
+      if (terminationPromise) {
+        void terminationPromise.then(() => finalize(code ?? -1))
+      } else {
+        finalize(code ?? -1)
+      }
     })
 
     timer = setInterval(() => {
@@ -780,10 +819,10 @@ function previewExecution(plan: SubprocessRunParams): CodexDryRunResult {
     ok: true,
     dryRun: true,
     operation: plan.operation,
-    cwd: plan.cwd,
+    cwd: redactRawText(plan.cwd, secrets),
     argv: plan.argv.map((arg) => redactRawText(arg, secrets)),
-    prompt: plan.stdinText !== null ? redactRawText(plan.stdinText, secrets) : null,
-    route: makeRouteView(plan.route),
+    prompt: plan.dryRunPrompt === null ? null : redactRawText(plan.dryRunPrompt, secrets),
+    route: makeRouteView(plan.route, secrets),
     sandbox: plan.sandbox,
     isolated: plan.isolated,
     ephemeral: plan.ephemeral,
@@ -791,594 +830,561 @@ function previewExecution(plan: SubprocessRunParams): CodexDryRunResult {
   }
 }
 
-function prepareSubcontractPlan(req: SubcontractRequest, config: ResolvedPluginConfig): SubprocessRunParams {
-  const task = req.task.trim()
-  if (!task) {
+type ExecutionRequest =
+  | { readonly operation: 'subcontract'; readonly req: SubcontractRequest }
+  | { readonly operation: 'resume'; readonly req: ResumeRequest }
+  | { readonly operation: 'review'; readonly req: ReviewRequest }
+
+interface ValidatedExecution {
+  readonly request: ExecutionRequest
+  readonly cwd: string
+  readonly inGit: boolean
+  readonly taskType: TaskType
+  readonly sandbox: SandboxMode
+  readonly worktree: boolean
+  readonly ephemeral: boolean
+  readonly images: readonly string[]
+  readonly reviewMode: ReviewMode
+  readonly reviewTarget?: string
+  readonly wantStructured: boolean
+  readonly idleTimeoutSec: number
+  readonly firstEventTimeoutSec: number
+  readonly maxTotalTimeoutSec: number
+}
+
+const RECHECK_WORKSPACE = '\n\n注意：当前工作区可能已包含部分中途改动，请先检查当前文件与 git 状态再继续完成上述任务。\n'
+
+function validateExecution(request: ExecutionRequest, config: ResolvedPluginConfig): ValidatedExecution {
+  const { operation, req } = request
+  if (operation === 'subcontract' && !req.task.trim()) {
     throw new Error('dsh-subcon: 参数 task 不能为空。')
   }
+  if (operation === 'resume') {
+    if (!req.sessionId.trim()) {
+      throw new Error('dsh-subcon: 参数 sessionId 不能为空（请先在初次外包时设置 persistSession=true 获取）。')
+    }
+    if (!req.feedback.trim()) throw new Error('dsh-subcon: 参数 feedback 不能为空。')
+  }
+
   const cwd = validateCwd(req.cwd)
-  const taskType = assertInList<TaskType>('taskType', (req.taskType ?? 'engineering').toLowerCase(), VALID_TASK_TYPES)
-  const sandbox = assertInList<SandboxMode>('sandbox', (req.sandbox ?? config.defaultSandbox).toLowerCase(), VALID_SANDBOXES)
-  const route = resolveDispatchRoute(
-    {
-      provider: req.provider,
-      tier: req.tier,
-      model: req.model,
-      effort: req.effort,
-      taskType,
-    },
-    config,
-  )
+  const inGit = isGitRepo(cwd, buildIsolatedProbeEnv(config))
+  const reviewMode = operation === 'review'
+    ? assertInList<ReviewMode>('mode', (req.mode ?? 'uncommitted').toLowerCase(), VALID_REVIEW_MODES)
+    : 'uncommitted'
+  const reviewTarget = operation === 'review' ? req.target?.trim() || undefined : undefined
+  if (operation === 'review') {
+    if (!inGit) throw new Error(`dsh-subcon: 代码审查要求目标目录为 Git 仓库：${cwd}`)
+    if (reviewMode !== 'uncommitted' && !reviewTarget) {
+      throw new Error(`dsh-subcon: 当 mode="${reviewMode}" 时必须提供 target（分支名或 commit SHA）。`)
+    }
+    if (reviewTarget && (reviewTarget.startsWith('-') || /[\x00-\x20\x7f]/.test(reviewTarget))) {
+      throw new Error('dsh-subcon: 审查 target 必须是有效的分支名或 commit SHA。')
+    }
+  }
 
-  const isCustom = route.provider.kind === 'custom_responses'
-  const isolationMode = isCustom || !(req.useUserConfig ?? !config.isolationMode)
-  const networkAccess = req.networkAccess ?? config.defaultNetworkAccess
-  const webSearch = resolveEffectiveWebSearch(
-    req.webSearch,
-    config.defaultWebSearch,
-    networkAccess,
-    route.provider.supportsWebSearch !== false,
+  const taskType = assertInList<TaskType>(
+    'taskType', (operation === 'review' ? 'engineering' : req.taskType ?? 'engineering').toLowerCase(), VALID_TASK_TYPES,
   )
-  const ephemeral = !(req.persistSession ?? !config.defaultEphemeral)
-  const worktree = req.worktree ?? false
+  const defaultSandbox = operation === 'review' ? config.defaultReviewSandbox : config.defaultSandbox
+  const sandbox = assertInList<SandboxMode>('sandbox', (req.sandbox ?? defaultSandbox).toLowerCase(), VALID_SANDBOXES)
+  if (req.webSearch) assertInList('webSearch', req.webSearch, VALID_WEB_SEARCH)
+  const wantStructured = (operation === 'subcontract' && Boolean(req.outputSchema))
+    || (req.structuredOutput ?? config.defaultStructuredOutput)
+  return {
+    request,
+    cwd,
+    inGit,
+    taskType,
+    sandbox,
+    worktree: operation === 'subcontract' && (req.worktree ?? false),
+    ephemeral: operation === 'review'
+      || (operation === 'subcontract' && !(req.persistSession ?? !config.defaultEphemeral)),
+    images: operation === 'review' ? [] : validateImagePaths(req.images),
+    reviewMode,
+    reviewTarget,
+    wantStructured,
+    idleTimeoutSec: resolveOptionalNonNeg(
+      req.timeoutSec, operation === 'review' ? config.reviewTimeoutSec : config.idleTimeoutSec, 'timeoutSec',
+    ),
+    firstEventTimeoutSec: resolveOptionalNonNeg(req.firstEventTimeoutSec, config.firstEventTimeoutSec, 'firstEventTimeoutSec'),
+    maxTotalTimeoutSec: resolveOptionalNonNeg(req.maxTotalTimeoutSec, config.maxTotalTimeoutSec, 'maxTotalTimeoutSec'),
+  }
+}
 
-  // Codex CLI 拒绝 `--worktree` 与 `--ignore-user-config` 或 `--ephemeral` 同时使用，提前在预览与执行阶段一致拦截
-  if (worktree && (isolationMode || ephemeral)) {
+function getAttemptSettings(execution: ValidatedExecution, route: ResolvedRoute, config: ResolvedPluginConfig) {
+  const { request, wantStructured } = execution
+  const agy = route.provider.kind === 'builtin_agy'
+  const isolated = agy || route.provider.kind === 'custom_responses'
+    || !(request.req.useUserConfig ?? !config.isolationMode)
+  const sandbox = !agy && request.operation === 'review' && wantStructured ? 'read-only' : execution.sandbox
+  return { agy, isolated, sandbox } as const
+}
+
+function validateFirstRoute(execution: ValidatedExecution, route: ResolvedRoute, config: ResolvedPluginConfig): void {
+  const { request, ephemeral, worktree, inGit, cwd } = execution
+  const { agy, isolated } = getAttemptSettings(execution, route, config)
+  if (request.operation === 'resume') {
+    const id = request.req.sessionId.trim()
+    if (!agy && !SESSION_UUID_RE.test(id)) {
+      throw new Error('dsh-subcon: Codex sessionId 必须为标准 UUID 格式。')
+    }
+    if (agy && (id.startsWith('-') || /[\x00-\x20\x7f]/.test(id))) {
+      throw new Error('dsh-subcon: AGY sessionId 格式无效。')
+    }
+  }
+  if (!worktree) return
+  if (isolated || ephemeral) {
     const conflicts: string[] = []
-    if (isolationMode) conflicts.push('--ignore-user-config (isolationMode)')
+    if (isolated) conflicts.push('--ignore-user-config (isolationMode)')
     if (ephemeral) conflicts.push('--ephemeral (defaultEphemeral)')
     throw new Error(
       `dsh-subcon: worktree=true 与当前隔离/临时参数冲突（${conflicts.join('、')}）。如需启用 Codex 原生 worktree，请显式传入 useUserConfig=true 与 persistSession=true（且仅限 builtin_openai 槽位）。`,
     )
   }
+  if (!inGit) throw new Error(`dsh-subcon: 目标目录不是 Git 仓库，无法开启 worktree=true：${cwd}`)
+}
 
-  const probeEnv = buildIsolatedProbeEnv(config)
-  const inGit = isGitRepo(cwd, probeEnv)
-  if (worktree && !inGit) {
-    throw new Error(`dsh-subcon: 目标目录不是 Git 仓库，无法开启 worktree=true：${cwd}`)
+function prepareAttempt(
+  execution: ValidatedExecution,
+  route: ResolvedRoute,
+  config: ResolvedPluginConfig,
+  dryRun: boolean,
+  recheckWorkspace = false,
+): SubprocessRunParams {
+  const { request, cwd, taskType, inGit, ephemeral, images, reviewMode, reviewTarget, wantStructured } = execution
+  const { operation, req } = request
+  const { agy, isolated, sandbox } = getAttemptSettings(execution, route, config)
+  if (agy && execution.worktree) {
+    throw new Error('dsh-subcon: AGY 后端不支持 --worktree，请使用 Codex (openai) 槽位或关闭 worktree。')
   }
-
-  const images = validateImagePaths(req.images)
-  const wantStructured = Boolean(req.outputSchema) || (req.structuredOutput ?? config.defaultStructuredOutput)
-  const supportsOutputSchema = route.provider.supportsOutputSchema !== false
-
-  const idleTimeoutSec = resolveOptionalNonNeg(req.timeoutSec, config.idleTimeoutSec, 'timeoutSec')
-  const firstEventTimeoutSec = resolveOptionalNonNeg(
-    req.firstEventTimeoutSec,
-    config.firstEventTimeoutSec,
-    'firstEventTimeoutSec',
-  )
-  const maxTotalTimeoutSec = resolveOptionalNonNeg(
-    req.maxTotalTimeoutSec,
-    config.maxTotalTimeoutSec,
-    'maxTotalTimeoutSec',
-  )
-
-  const binary = resolveCodexCommand(config)
-  const commonArgs = buildCommonConfigArgs({
-    config,
-    route,
-    networkAccess,
-    webSearch,
-    isolationMode,
-  })
-
+  const binary = agy ? resolveAgyCommand(config, buildIsolatedProbeEnv(config)) : resolveCodexCommand(config)
+  const protocol = agy ? 'agy' : 'codex'
+  const nativeReview = operation === 'review' && !wantStructured && !agy
+  const customSchema = operation === 'subcontract' ? req.outputSchema : undefined
+  const schemaPath = operation === 'review' ? REVIEW_SCHEMA_PATH : getBuiltinSchemaPath(taskType)
+  const supportsSchema = (agy && operation === 'review') || route.provider.supportsOutputSchema !== false
   let cleanupDir: string | undefined
   let outputFile: string | undefined
-  let outputSchemaPath: string | undefined
-  let inlineSchema: Readonly<Record<string, unknown>> | undefined
-  let expectedSchema: Readonly<Record<string, unknown>> | undefined
 
   try {
-    if (!req.dryRun) {
+    if (!dryRun && ((!agy && route.provider.kind === 'builtin_openai') || (supportsSchema && customSchema))) {
       cleanupDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-subcon-'))
-      if (!isCustom) {
-        outputFile = path.join(cleanupDir, 'last_message.txt')
+      if (!agy && route.provider.kind === 'builtin_openai') {
+        outputFile = path.join(cleanupDir, operation === 'review' ? 'review_last_message.txt' : 'last_message.txt')
+      }
+    }
+    const expectedSchema = wantStructured ? customSchema ?? loadJsonSchemaFile(schemaPath) : undefined
+    const inlineOutputSchema = supportsSchema ? undefined : expectedSchema
+    let outputSchemaPath: string | undefined
+    if (wantStructured && supportsSchema) {
+      outputSchemaPath = schemaPath
+      if (customSchema) {
+        outputSchemaPath = cleanupDir ? path.join(cleanupDir, 'output_schema.json') : '<inline-output-schema.json>'
+        if (cleanupDir) writeFileSync(outputSchemaPath, JSON.stringify(customSchema, null, 2), { mode: 0o600 })
       }
     }
 
-    if (wantStructured) {
-      const schemaObj = req.outputSchema ?? loadJsonSchemaFile(getBuiltinSchemaPath(taskType))
-      expectedSchema = schemaObj
-      if (supportsOutputSchema) {
-        if (req.outputSchema) {
-          if (cleanupDir) {
-            outputSchemaPath = path.join(cleanupDir, 'output_schema.json')
-            writeFileSync(outputSchemaPath, JSON.stringify(req.outputSchema, null, 2), 'utf8')
-          } else {
-            outputSchemaPath = '<inline-output-schema.json>'
-          }
-        } else {
-          outputSchemaPath = getBuiltinSchemaPath(taskType)
-        }
+    const neutralizeFraming = config.neutralizeFraming
+    const promptOptions = { inlineOutputSchema, neutralizeFraming }
+    const workspaceNotice = recheckWorkspace ? RECHECK_WORKSPACE : ''
+    const nativeInstructions = nativeReview
+      ? packageReviewInstructions(req.focus, undefined, neutralizeFraming) + workspaceNotice : undefined
+    let prompt: string | null
+    if (operation === 'subcontract') {
+      prompt = packageSubcontractPrompt({
+        ...req, ...promptOptions, taskType, includeCompletionGuidelines: config.includeCompletionGuidelines,
+      })
+    } else if (operation === 'resume') {
+      prompt = packageResumePrompt({ ...req, ...promptOptions })
+    } else {
+      prompt = nativeReview ? null : packageStructuredReviewPrompt({
+        ...promptOptions, mode: reviewMode, target: reviewTarget, focus: req.focus,
+      })
+    }
+    if (prompt !== null) prompt += workspaceNotice
+
+    let argv: string[]
+    if (agy) {
+      const args = { agyBase: binary.argv, model: route.model, effort: route.effort, sandbox, outputSchemaPath }
+      if (operation === 'resume') {
+        argv = buildAgyResumeArgv({ ...args, sessionId: req.sessionId.trim() })
+      } else if (operation === 'review') {
+        argv = buildAgyReviewArgv(args)
       } else {
-        inlineSchema = schemaObj
+        argv = buildAgyExecArgv(args)
+      }
+    } else {
+      const networkAccess = req.networkAccess ?? config.defaultNetworkAccess
+      const commonArgs = buildCommonConfigArgs({
+        config,
+        route,
+        networkAccess,
+        webSearch: resolveEffectiveWebSearch(
+          req.webSearch, config.defaultWebSearch, networkAccess, route.provider.supportsWebSearch !== false,
+        ),
+        isolationMode: isolated,
+        developerInstructions: nativeInstructions,
+      })
+      const args = { codexBase: binary.argv, commonArgs, model: route.model, sandbox, outputSchemaPath, outputFile }
+      if (operation === 'resume') {
+        argv = buildResumeArgv({ ...args, cwd, sessionId: req.sessionId.trim(), images, inGit })
+      } else if (nativeReview) {
+        argv = buildReviewArgv({ ...args, mode: reviewMode, target: reviewTarget })
+      } else {
+        argv = buildExecArgv({ ...args, cwd, images, worktree: execution.worktree, inGit, ephemeral })
       }
     }
-
-    const prompt = packageSubcontractPrompt({
-      task,
-      taskType,
-      context: req.context,
-      filesHint: req.filesHint,
-      acceptanceCriteria: req.acceptanceCriteria,
-      verificationCommands: req.verificationCommands,
-      includeCompletionGuidelines: config.includeCompletionGuidelines,
-      inlineOutputSchema: inlineSchema,
-      neutralizeFraming: config.neutralizeFraming,
-    })
-
-    const argv = buildExecArgv({
-      codexBase: binary.argv,
-      commonArgs,
-      model: route.model,
-      cwd,
-      images,
-      sandbox,
-      worktree,
-      inGit,
-      ephemeral,
-      outputSchemaPath,
-      outputFile,
-    })
 
     return {
-      operation: 'subcontract',
-      cwd,
-      route,
-      config,
-      sandbox,
-      isolated: isolationMode,
-      ephemeral,
+      operation, protocol, cwd, route, config, sandbox, isolated, ephemeral, argv,
+      dryRunPrompt: prompt,
+      stdinText: agy && prompt !== null ? encodeAgyStreamInput(prompt, images) : prompt,
+      outputFile, cleanupDir, expectedSchema,
       parseStructured: wantStructured,
-      expectedSchema,
-      stdinText: prompt,
-      argv,
-      outputFile,
-      cleanupDir,
-      idleTimeoutSec,
-      firstEventTimeoutSec,
-      maxTotalTimeoutSec,
+      idleTimeoutSec: execution.idleTimeoutSec,
+      firstEventTimeoutSec: execution.firstEventTimeoutSec,
+      maxTotalTimeoutSec: execution.maxTotalTimeoutSec,
       signal: req.signal,
       onProgress: req.onProgress,
     }
   } catch (err) {
     if (cleanupDir) {
-      try {
-        rmSync(cleanupDir, { recursive: true, force: true })
-      } catch {
-        // 忽略清理失败
-      }
+      try { rmSync(cleanupDir, { recursive: true, force: true }) } catch {}
     }
     throw err
+  }
+}
+
+function planExecution(
+  request: ExecutionRequest, config: ResolvedPluginConfig, balancer: SubconLoadBalancer, preview = false,
+) {
+  const { operation, req } = request
+  const execution = validateExecution(request, config)
+  const overrides: RouteRequestOverrides = {
+    provider: req.provider,
+    tier: req.tier ?? (operation === 'review' ? 'senior' : undefined),
+    model: req.model,
+    effort: req.effort,
+    taskType: execution.taskType,
+    isReview: operation === 'review',
+  }
+  const { candidates, failoverAllowed } = balancer.planCandidates({
+    config, overrides, operation, worktree: execution.worktree, preview,
+    sessionId: operation === 'resume' ? req.sessionId.trim() : undefined,
+  })
+  const modelOwner = req.model ? findProviderByModel(req.model, config) : undefined
+  const explicit = req.provider?.trim()
+  const routes = candidates.map((key) => resolveDispatchRoute(
+    modelOwner && modelOwner !== key && operation !== 'resume' && (!explicit || explicit === 'auto')
+      ? { ...overrides, model: undefined } : overrides,
+    config,
+    key,
+  ))
+  const firstRoute = routes[0]
+  if (!firstRoute) throw new Error('dsh-subcon: 无法确定本次执行的后端。')
+  validateFirstRoute(execution, firstRoute, config)
+  return { execution, firstRoute, routes, failoverAllowed }
+}
+
+function planExecutionSafely(
+  request: ExecutionRequest, config: ResolvedPluginConfig, balancer: SubconLoadBalancer, preview = false,
+) {
+  try {
+    return planExecution(request, config, balancer, preview)
+  } catch (err) {
+    if (!(err instanceof Error)) throw err
+    const safeMessage = redactRawText(err.message, collectSecrets(config))
+    if (safeMessage !== err.message) throw new Error(safeMessage)
+    throw err
+  }
+}
+
+function previewBalancedExecution(
+  request: ExecutionRequest, config: ResolvedPluginConfig, options?: ExecutionOptions,
+): CodexDryRunResult {
+  const { execution, routes } = planExecutionSafely(request, config, options?.balancer ?? defaultLoadBalancer, true)
+  let error: unknown
+  for (const route of routes) {
+    try {
+      return previewExecution(prepareAttempt(execution, route, config, true))
+    } catch (err) {
+      error = err
+    }
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  throw new Error(redactRawText(message, collectSecrets(config)))
+}
+
+function startBalancedExecution(
+  request: ExecutionRequest, config: ResolvedPluginConfig, options?: ExecutionOptions,
+): RunningExecutionHandle {
+  const { operation, req } = request
+  const balancer = options?.balancer ?? defaultLoadBalancer
+  const { execution, firstRoute, routes, failoverAllowed } = planExecutionSafely(request, config, balancer)
+  const secrets = collectSecrets(config)
+  const progressSecrets = collectProgressSecrets(config, secrets)
+  const attemptedProviders: string[] = []
+  const failedAttempts: FailoverAttempt[] = []
+  let cancelled = false
+  let cancellation: Promise<void> | undefined
+  let activeAttempt: RunningExecutionHandle | undefined
+  let currentRoute = firstRoute
+  let recheckWorkspace = false
+  const isCancelled = () => cancelled || req.signal?.aborted === true
+  const label = (route: ResolvedRoute) => redactRawText(getProviderDisplayName(route.provider), progressSecrets)
+  const finish = (result: CodexExecutionResult): CodexExecutionResult => failedAttempts.length
+    ? { ...result, failover: { attemptedProviders, failedAttempts } }
+    : result
+  const failure = (
+    route: ResolvedRoute, errorType: 'cancelled' | 'execution_error', hint: string,
+  ): CodexExecutionResult => {
+    const { sandbox, isolated } = getAttemptSettings(execution, route, config)
+    return {
+      ok: false, operation, cwd: redactRawText(execution.cwd, secrets), exitCode: -1, elapsedSec: 0, sessionId: null,
+      output: '', usage: null, eventCount: 0, commandsTotal: 0, route: makeRouteView(route, secrets),
+      sandbox, isolated, ephemeral: execution.ephemeral, errorType,
+      fallbackRecommended: errorType !== 'cancelled', hint,
+    }
+  }
+
+  const run = async (): Promise<CodexExecutionResult> => {
+    for (const [index, route] of routes.entries()) {
+      currentRoute = route
+      if (isCancelled()) {
+        return finish(failure(route, 'cancelled', `${label(route)} 外包任务在启动前已取消。`))
+      }
+      const providerKey = route.providerKey
+      attemptedProviders.push(redactRawText(providerKey, secrets))
+      const release = balancer.acquire(providerKey)
+      let preparationError: string | undefined
+      let result: CodexExecutionResult
+      try {
+        let plan: SubprocessRunParams | undefined
+        try {
+          plan = prepareAttempt(execution, route, config, false, recheckWorkspace)
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          preparationError = redactRawText(message, secrets)
+        }
+        if (plan) {
+          activeAttempt = runSingleAttempt(plan)
+          result = await activeAttempt.result
+        } else {
+          result = failure(route, 'execution_error', preparationError ?? 'dsh-subcon: 初始化执行后端失败。')
+        }
+      } finally {
+        activeAttempt = undefined
+        release()
+      }
+
+      if (result.ok) {
+        balancer.recordSuccess(providerKey)
+        if (!result.ephemeral && result.sessionId) balancer.recordSessionProvider(result.sessionId, providerKey)
+        return finish(result)
+      }
+      if (result.errorType === 'cancelled') return finish(result)
+      const errorType = result.errorType ?? 'execution_error'
+      const hint = result.hint ?? ''
+      balancer.recordFailure(
+        providerKey, preparationError === undefined ? errorType : 'binary_missing', hint, config.failoverCooldownSec,
+      )
+
+      const next = routes[index + 1]
+      if (next && failoverAllowed && preparationError !== undefined) {
+        // 准备失败可同步发生。等调用方拿到句柄并注册进度后再通知切换。
+        await Promise.resolve()
+        if (isCancelled()) return finish(failure(route, 'cancelled', `${label(route)} 外包任务已取消。`))
+      }
+      const shouldFailover = next && failoverAllowed && !isCancelled()
+        && balancer.isFailoverEligibleError(errorType, result.fallbackRecommended)
+      if (shouldFailover || failedAttempts.length) {
+        failedAttempts.push({ provider: result.route.provider, errorType, ...(hint ? { hint } : {}) })
+      }
+      if (!shouldFailover) {
+        return finish(result)
+      }
+
+      balancer.recordFailover(providerKey)
+      recheckWorkspace ||= result.commandsTotal > 0
+      currentRoute = next
+      const phaseText = `${label(route)} 失败（${errorType}），正在故障转移至 ${label(next)}…`
+      emitProgress(req.onProgress, {
+        route: makeRouteView(next, progressSecrets),
+        stage: 'starting',
+        phaseText,
+        eventCount: 0,
+        commandsTotal: 0,
+        activeCommand: null,
+        latestMessage: null,
+        sessionId: null,
+        usage: null,
+        steps: [],
+        activity: { at: new Date().toISOString(), stage: 'starting', kind: 'lifecycle', summary: phaseText },
+      })
+    }
+    throw new Error('dsh-subcon: 所有候选后端均已处理。')
+  }
+
+  const runPromise = run()
+  return {
+    result: runPromise,
+    get route() { return makeRouteView(currentRoute, secrets) },
+    cancel() {
+      cancelled = true
+      cancellation ??= Promise.resolve(activeAttempt?.cancel())
+        .then(() => runPromise)
+        .then(() => undefined)
+      return cancellation
+    },
   }
 }
 
 export function startSubcontractExecution(
-  req: SubcontractRequest,
-  config: ResolvedPluginConfig,
+  req: SubcontractRequest, config: ResolvedPluginConfig, options?: ExecutionOptions,
 ): RunningExecutionHandle {
-  return runCodexSubprocess(prepareSubcontractPlan({ ...req, dryRun: false }, config))
+  return startBalancedExecution({ operation: 'subcontract', req }, config, options)
 }
 
 export async function executeSubcontract(
-  req: SubcontractRequest,
-  config: ResolvedPluginConfig,
+  req: SubcontractRequest, config: ResolvedPluginConfig, options?: ExecutionOptions,
 ): Promise<CodexRunResponse> {
-  if (req.dryRun) return previewExecution(prepareSubcontractPlan(req, config))
-  return startSubcontractExecution(req, config).result
-}
-
-function prepareResumePlan(
-  req: ResumeRequest,
-  config: ResolvedPluginConfig,
-): SubprocessRunParams {
-  const sessionId = req.sessionId.trim()
-  if (!sessionId) {
-    throw new Error('dsh-subcon: 参数 sessionId 不能为空（请先在初次外包时设置 persistSession=true 获取）。')
-  }
-  if (!SESSION_UUID_RE.test(sessionId)) {
-    throw new Error(
-      `dsh-subcon: 无效的 Codex sessionId="${sessionId}"，必须为标准 UUID 格式（防止 Codex 将非 UUID 当作新会话名称静默创建新会话）。`,
-    )
-  }
-  const feedback = req.feedback.trim()
-  if (!feedback) {
-    throw new Error('dsh-subcon: 参数 feedback 不能为空。')
-  }
-  const cwd = validateCwd(req.cwd)
-  const taskType = assertInList<TaskType>('taskType', (req.taskType ?? 'engineering').toLowerCase(), VALID_TASK_TYPES)
-  const sandbox = assertInList<SandboxMode>('sandbox', (req.sandbox ?? config.defaultSandbox).toLowerCase(), VALID_SANDBOXES)
-  const route = resolveDispatchRoute(
-    {
-      provider: req.provider,
-      tier: req.tier,
-      model: req.model,
-      effort: req.effort,
-      taskType,
-    },
-    config,
-  )
-
-  const isCustom = route.provider.kind === 'custom_responses'
-  const isolationMode = isCustom || !(req.useUserConfig ?? !config.isolationMode)
-  const networkAccess = req.networkAccess ?? config.defaultNetworkAccess
-  const webSearch = resolveEffectiveWebSearch(
-    req.webSearch,
-    config.defaultWebSearch,
-    networkAccess,
-    route.provider.supportsWebSearch !== false,
-  )
-  const probeEnv = buildIsolatedProbeEnv(config)
-  const inGit = isGitRepo(cwd, probeEnv)
-  const images = validateImagePaths(req.images)
-  const wantStructured = req.structuredOutput ?? config.defaultStructuredOutput
-  const supportsOutputSchema = route.provider.supportsOutputSchema !== false
-
-  const idleTimeoutSec = resolveOptionalNonNeg(req.timeoutSec, config.idleTimeoutSec, 'timeoutSec')
-  const firstEventTimeoutSec = resolveOptionalNonNeg(
-    req.firstEventTimeoutSec,
-    config.firstEventTimeoutSec,
-    'firstEventTimeoutSec',
-  )
-  const maxTotalTimeoutSec = resolveOptionalNonNeg(
-    req.maxTotalTimeoutSec,
-    config.maxTotalTimeoutSec,
-    'maxTotalTimeoutSec',
-  )
-
-  const binary = resolveCodexCommand(config)
-  const commonArgs = buildCommonConfigArgs({
-    config,
-    route,
-    networkAccess,
-    webSearch,
-    isolationMode,
-  })
-
-  let cleanupDir: string | undefined
-  let outputFile: string | undefined
-  let outputSchemaPath: string | undefined
-  let inlineSchema: Readonly<Record<string, unknown>> | undefined
-  let expectedSchema: Readonly<Record<string, unknown>> | undefined
-  let prompt: string
-  let argv: string[]
-
-  try {
-    if (!req.dryRun) {
-      cleanupDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-subcon-resume-'))
-      if (!isCustom) {
-        outputFile = path.join(cleanupDir, 'last_message.txt')
-      }
-    }
-
-    if (wantStructured) {
-      const schemaPath = getBuiltinSchemaPath(taskType)
-      expectedSchema = loadJsonSchemaFile(schemaPath)
-      if (supportsOutputSchema) {
-        outputSchemaPath = schemaPath
-      } else {
-        inlineSchema = expectedSchema
-      }
-    }
-
-    prompt = packageResumePrompt({
-      feedback,
-      filesHint: req.filesHint,
-      verificationCommands: req.verificationCommands,
-      inlineOutputSchema: inlineSchema,
-      neutralizeFraming: config.neutralizeFraming,
-    })
-
-    argv = buildResumeArgv({
-      codexBase: binary.argv,
-      commonArgs,
-      model: route.model,
-      cwd,
-      sessionId,
-      images,
-      sandbox,
-      inGit,
-      outputSchemaPath,
-      outputFile,
-    })
-  } catch (err) {
-    if (cleanupDir) {
-      try {
-        rmSync(cleanupDir, { recursive: true, force: true })
-      } catch {
-        // 忽略清理失败
-      }
-    }
-    throw err
-  }
-
-  return {
-    operation: 'resume',
-    argv,
-    cwd,
-    stdinText: prompt,
-    outputFile,
-    cleanupDir,
-    parseStructured: wantStructured,
-    expectedSchema,
-    sandbox,
-    isolated: isolationMode,
-    ephemeral: false,
-    route,
-    config,
-    idleTimeoutSec,
-    firstEventTimeoutSec,
-    maxTotalTimeoutSec,
-    signal: req.signal,
-    onProgress: req.onProgress,
-  }
+  if (req.dryRun) return previewBalancedExecution({ operation: 'subcontract', req }, config, options)
+  return startSubcontractExecution(req, config, options).result
 }
 
 export function startResumeExecution(
-  req: ResumeRequest,
-  config: ResolvedPluginConfig,
+  req: ResumeRequest, config: ResolvedPluginConfig, options?: ExecutionOptions,
 ): RunningExecutionHandle {
-  return runCodexSubprocess(prepareResumePlan({ ...req, dryRun: false }, config))
+  return startBalancedExecution({ operation: 'resume', req }, config, options)
 }
 
 export async function executeResume(
-  req: ResumeRequest,
-  config: ResolvedPluginConfig,
+  req: ResumeRequest, config: ResolvedPluginConfig, options?: ExecutionOptions,
 ): Promise<CodexRunResponse> {
-  if (req.dryRun) return previewExecution(prepareResumePlan(req, config))
-  return startResumeExecution(req, config).result
-}
-
-function prepareReviewPlan(
-  req: ReviewRequest,
-  config: ResolvedPluginConfig,
-): SubprocessRunParams {
-  const cwd = validateCwd(req.cwd)
-  const probeEnv = buildIsolatedProbeEnv(config)
-  if (!isGitRepo(cwd, probeEnv)) {
-    throw new Error(`dsh-subcon: 代码审查要求目标目录为 Git 仓库：${cwd}`)
-  }
-
-  const mode = assertInList<ReviewMode>('mode', (req.mode ?? 'uncommitted').toLowerCase(), VALID_REVIEW_MODES)
-  const target = req.target?.trim() || undefined
-  if ((mode === 'base' || mode === 'commit') && !target) {
-    throw new Error(`dsh-subcon: 当 mode="${mode}" 时必须提供 target（分支名或 commit SHA）。`)
-  }
-
-  const sandbox = assertInList<SandboxMode>(
-    'sandbox',
-    (req.sandbox ?? config.defaultReviewSandbox).toLowerCase(),
-    VALID_SANDBOXES,
-  )
-  const route = resolveDispatchRoute(
-    {
-      provider: req.provider,
-      tier: req.tier ?? 'senior',
-      model: req.model,
-      effort: req.effort,
-      isReview: true,
-    },
-    config,
-  )
-
-  const isCustom = route.provider.kind === 'custom_responses'
-  const isolationMode = isCustom || !(req.useUserConfig ?? !config.isolationMode)
-  const networkAccess = req.networkAccess ?? config.defaultNetworkAccess
-  const webSearch = resolveEffectiveWebSearch(
-    req.webSearch,
-    config.defaultWebSearch,
-    networkAccess,
-    route.provider.supportsWebSearch !== false,
-  )
-  const wantStructured = req.structuredOutput ?? config.defaultStructuredOutput
-  const supportsOutputSchema = route.provider.supportsOutputSchema !== false
-
-  const idleTimeoutSec = resolveOptionalNonNeg(req.timeoutSec, config.reviewTimeoutSec, 'timeoutSec')
-  const firstEventTimeoutSec = resolveOptionalNonNeg(
-    req.firstEventTimeoutSec,
-    config.firstEventTimeoutSec,
-    'firstEventTimeoutSec',
-  )
-  const maxTotalTimeoutSec = resolveOptionalNonNeg(
-    req.maxTotalTimeoutSec,
-    config.maxTotalTimeoutSec,
-    'maxTotalTimeoutSec',
-  )
-
-  const binary = resolveCodexCommand(config)
-
-  let cleanupDir: string | undefined
-  let outputFile: string | undefined
-  let outputSchemaPath: string | undefined
-  let inlineSchema: Readonly<Record<string, unknown>> | undefined
-  let expectedSchema: Readonly<Record<string, unknown>> | undefined
-  let stdinText: string | null = null
-  let argv: string[]
-
-  try {
-    if (!req.dryRun) {
-      cleanupDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-subcon-review-'))
-      if (!isCustom) {
-        outputFile = path.join(cleanupDir, 'review_last_message.txt')
-      }
-    }
-
-    if (wantStructured) {
-      // Codex 0.173.0 原生 `exec review` 不将 `--output-schema` 传入审查轮次，
-      // 因此结构化审查改走支持 schema 强校验的只读 `codex exec` 路径。
-      expectedSchema = loadJsonSchemaFile(REVIEW_SCHEMA_PATH)
-      if (supportsOutputSchema) {
-        outputSchemaPath = REVIEW_SCHEMA_PATH
-      } else {
-        inlineSchema = expectedSchema
-      }
-      const commonArgs = buildCommonConfigArgs({
-        config,
-        route,
-        networkAccess,
-        webSearch,
-        isolationMode,
-      })
-      stdinText = packageStructuredReviewPrompt({
-        mode,
-        target,
-        focus: req.focus,
-        inlineOutputSchema: inlineSchema,
-        neutralizeFraming: config.neutralizeFraming,
-      })
-      argv = buildExecArgv({
-        codexBase: binary.argv,
-        commonArgs,
-        model: route.model,
-        cwd,
-        images: [],
-        sandbox: 'read-only',
-        worktree: false,
-        inGit: true,
-        ephemeral: true,
-        outputSchemaPath,
-        outputFile,
-      })
-    } else {
-      const reviewInstructions = packageReviewInstructions(
-        req.focus,
-        undefined,
-        config.neutralizeFraming,
-      )
-      const commonArgs = buildCommonConfigArgs({
-        config,
-        route,
-        networkAccess,
-        webSearch,
-        isolationMode,
-        developerInstructions: reviewInstructions,
-      })
-      argv = buildReviewArgv({
-        codexBase: binary.argv,
-        commonArgs,
-        model: route.model,
-        mode,
-        target,
-        sandbox,
-        outputFile,
-      })
-    }
-  } catch (err) {
-    if (cleanupDir) {
-      try {
-        rmSync(cleanupDir, { recursive: true, force: true })
-      } catch {
-        // 忽略清理失败
-      }
-    }
-    throw err
-  }
-
-  return {
-    operation: 'review',
-    argv,
-    cwd,
-    stdinText,
-    outputFile,
-    cleanupDir,
-    parseStructured: wantStructured,
-    expectedSchema,
-    sandbox: wantStructured ? 'read-only' : sandbox,
-    isolated: isolationMode,
-    ephemeral: true,
-    route,
-    config,
-    idleTimeoutSec,
-    firstEventTimeoutSec,
-    maxTotalTimeoutSec,
-    signal: req.signal,
-    onProgress: req.onProgress,
-  }
+  if (req.dryRun) return previewBalancedExecution({ operation: 'resume', req }, config, options)
+  return startResumeExecution(req, config, options).result
 }
 
 export function startReviewExecution(
-  req: ReviewRequest,
-  config: ResolvedPluginConfig,
+  req: ReviewRequest, config: ResolvedPluginConfig, options?: ExecutionOptions,
 ): RunningExecutionHandle {
-  return runCodexSubprocess(prepareReviewPlan({ ...req, dryRun: false }, config))
+  return startBalancedExecution({ operation: 'review', req }, config, options)
 }
 
 export async function executeReview(
-  req: ReviewRequest,
-  config: ResolvedPluginConfig,
+  req: ReviewRequest, config: ResolvedPluginConfig, options?: ExecutionOptions,
 ): Promise<CodexRunResponse> {
-  if (req.dryRun) return previewExecution(prepareReviewPlan(req, config))
-  return startReviewExecution(req, config).result
+  if (req.dryRun) return previewBalancedExecution({ operation: 'review', req }, config, options)
+  return startReviewExecution(req, config, options).result
+}
+
+function probeCli(
+  resolve: () => ResolvedCodexBinary,
+  env: NodeJS.ProcessEnv,
+  secrets: readonly string[],
+  protocol: StreamProtocol,
+) {
+  let binary: ResolvedCodexBinary
+  try {
+    binary = resolve()
+  } catch {
+    return { found: false, ready: false, path: null, version: null, bypassedCmdWrapper: false }
+  }
+  const [cmd, ...baseArgs] = binary.argv
+  const result = cmd ? spawnSync(cmd, [...baseArgs, '--version'], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf8',
+    timeout: 5_000,
+  }) : undefined
+  const lines = redactRawText(`${result?.stdout ?? ''}\n${result?.stderr ?? ''}`, secrets)
+    .split(/\r?\n/).map((line) => line.trim())
+    .filter((line) => line && !/^warning\b/i.test(line))
+  const version = protocol === 'codex'
+    ? lines.find((line) => /codex/i.test(line)) ?? lines[0]
+    : lines.map((line) => line.match(/\b\d+\.\d+\.\d+(?:-[\w.-]+)?\b/)?.[0]).find(Boolean) ?? lines[0]
+  return {
+    found: true,
+    ready: result?.status === 0,
+    path: redactRawText(binary.discoveredPath, secrets),
+    version: result?.status === 0 ? version ?? null : null,
+    bypassedCmdWrapper: binary.bypassedCmdWrapper,
+  }
 }
 
 export function checkCodexHealth(
   config: ResolvedPluginConfig,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  options?: ExecutionOptions,
 ): CodexHealthResult {
   const secrets = collectSecrets(config, env)
   const probeEnv = buildIsolatedProbeEnv(config, env)
-  let codexFound = false
-  let codexPath: string | null = null
-  let codexVersion: string | null = null
-  let bypassedCmdWrapper = false
-  let binaryError: string | null = null
-
-  try {
-    const resolved = resolveCodexCommand(config, probeEnv)
-    codexFound = true
-    codexPath = resolved.discoveredPath
-    bypassedCmdWrapper = resolved.bypassedCmdWrapper
-
-    const [cmd, ...baseArgs] = resolved.argv
-    if (cmd) {
-      const ver = spawnSync(cmd, [...baseArgs, '--version'], {
-        env: probeEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        encoding: 'utf8',
-        timeout: 5000,
-      })
-      const output = redactRawText(`${ver.stdout ?? ''}\n${ver.stderr ?? ''}`, secrets)
-      const line = output
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .find((l) => /codex/i.test(l) && !/^warning:/i.test(l))
-      codexVersion = line ?? (output.trim() || null)
-    }
-  } catch (err) {
-    binaryError = redactRawText(err instanceof Error ? err.message : String(err), secrets)
-  }
-
+  const balancer = options?.balancer ?? defaultLoadBalancer
+  const codex = probeCli(() => resolveCodexCommand(config, probeEnv), probeEnv, secrets, 'codex')
+  const agy = probeCli(() => resolveAgyCommand(config, probeEnv), probeEnv, secrets, 'agy')
+  const now = Date.now()
+  const readyKeys = new Set<string>()
+  const envConfiguredFor = (key: string) => process.platform === 'win32'
+    ? [config.env, env].some((source) => Object.keys(source).some(
+        (name) => name.toLowerCase() === key.toLowerCase() && Boolean(source[name]),
+      ))
+    : Boolean(config.env[key] || env[key])
   const providers = Object.entries(config.providers).map(([key, provider]) => {
     const envKey = provider.envKey?.trim()
-    const envConfigured = envKey ? Boolean(config.env[envKey] || env[envKey]) : undefined
-    const ready = provider.kind === 'builtin_openai'
-      ? codexFound
-      : codexFound && Boolean(provider.baseUrl) && (!envKey || Boolean(envConfigured))
+    const envConfigured = envKey ? envConfiguredFor(envKey) : undefined
+    const probe = provider.kind === 'builtin_agy' ? agy : codex
+    const ready = probe.ready && (provider.kind !== 'custom_responses'
+      || (Boolean(provider.baseUrl) && (!envKey || Boolean(envConfigured))))
+    if (ready) readyKeys.add(key)
+    const { inFlight, cooldownRemainingSec, consecutiveFailures, totalSuccess, totalFailures, lastErrorType } =
+      balancer.getSnapshot(key, now)
     return {
-      key,
+      key: redactRawText(key, secrets),
       kind: provider.kind,
       ready,
-      ...(envKey ? { envKey, envConfigured } : {}),
-      ...(provider.defaultModel ? { defaultModel: provider.defaultModel } : {}),
+      ...(envKey ? { envKey: redactRawText(envKey, secrets), envConfigured } : {}),
+      ...(provider.defaultModel ? { defaultModel: redactRawText(provider.defaultModel, secrets) } : {}),
+      binaryPath: probe.path,
+      version: probe.version,
+      inFlight,
+      cooldownRemainingSec,
+      consecutiveFailures,
+      totalSuccess,
+      totalFailures,
+      ...(lastErrorType ? { lastErrorType } : {}),
     }
   })
 
-  const ok = codexFound && providers.some((p) => p.key === config.slots.primary && p.ready)
+  const { workMode, failoverEnabled, loadBalanceStrategy, failoverCooldownSec, slots } = config
+  const primaryReady = readyKeys.has(slots.primary)
+  const secondaryReady = slots.secondary !== undefined && readyKeys.has(slots.secondary)
+  const ok = workMode === 'load_balance' ? config.loadBalanceProviders.some((key) => readyKeys.has(key))
+    : workMode === 'secondary_only' ? secondaryReady || (failoverEnabled && primaryReady)
+    : primaryReady || (failoverEnabled && secondaryReady)
+  const status = (cli: typeof codex) => cli.ready ? `就绪（${cli.version ?? cli.path}）`
+    : cli.found ? '版本探测失败' : '未找到'
+  const modeLabel = workMode === 'load_balance' ? `负载均衡（${loadBalanceStrategy}）`
+    : { primary_only: '主槽优先', hybrid: '主副槽分工', secondary_only: '副槽优先' }[workMode]
   const hint = redactRawText(
-    ok
-      ? `Codex CLI 就绪（${codexVersion ?? codexPath}），默认以零侵入隔离模式将 DSH 子任务包装为常规请求外包执行。`
-      : binaryError ?? 'Codex CLI 或主槽 Provider 尚未就绪，请检查安装路径与认证配置。',
+    `Codex ${status(codex)}，AGY ${status(agy)}。当前为${modeLabel}，故障转移已${failoverEnabled ? '开启' : '关闭'}。`
+    + (ok ? '' : '当前路由没有就绪后端，请检查安装和 Provider 配置。'),
     secrets,
   )
 
   return {
     ok,
-    codexFound,
-    codexPath,
-    codexVersion,
-    bypassedCmdWrapper,
-    workMode: config.workMode,
+    codexFound: codex.found,
+    codexPath: codex.path,
+    codexVersion: codex.version,
+    agyFound: agy.found,
+    agyPath: agy.path,
+    agyVersion: agy.version,
+    bypassedCmdWrapper: codex.bypassedCmdWrapper,
+    workMode,
+    loadBalanceStrategy,
+    loadBalanceProviders: config.loadBalanceProviders.map((key) => redactRawText(key, secrets)),
+    failoverEnabled,
+    failoverCooldownSec,
     hybridStrategy: config.hybridStrategy,
     isolationMode: config.isolationMode,
     defaultEphemeral: config.defaultEphemeral,

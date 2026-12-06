@@ -6,7 +6,7 @@ import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { resolvePluginConfig } from '../src/config.ts'
 import { JsonlStreamAggregator } from '../src/jsonl.ts'
-import type { RunProgressUpdate } from '../src/types.ts'
+import type { DshSubconConfig, RunProgressUpdate } from '../src/types.ts'
 import {
   checkCodexHealth,
   executeResume,
@@ -271,10 +271,13 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
     rmSync(tmpRoot, { recursive: true, force: true })
   })
 
+  const codexOnly = (raw: DshSubconConfig) =>
+    resolvePluginConfig({ workMode: 'primary_only', failoverEnabled: false, ...raw })
+
   it('streams bounded, redacted Codex progress without changing the final report', async () => {
     const secret = 'isolated-fixture-key'
     const providerSecret = 'z!9'
-    const cfg = resolvePluginConfig({
+    const cfg = codexOnly({
       codexBin: mockBin,
       isolatedEnvKeys: ['MOCK_SECRET_KEY'],
       providers: {
@@ -327,7 +330,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
   })
 
   it('cancels live resume and review processes and preserves their dispatch route', { timeout: 10_000 }, async () => {
-    const cfg = resolvePluginConfig({
+    const cfg = codexOnly({
       codexBin: mockBin,
       env: { MOCK_CODEX_MODE: 'hang-after-event' },
       disposeGraceMs: 100,
@@ -356,7 +359,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
   })
 
   it('executes normal subcontract request with isolation flags and parses JSONL', async () => {
-    const cfg = resolvePluginConfig({ codexBin: mockBin })
+    const cfg = codexOnly({ codexBin: mockBin })
     const res = await executeSubcontract(
       {
         task: '修复解析器对空字符串的边界处理',
@@ -375,13 +378,27 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
     assert.deepEqual(res.usage, { input_tokens: 120, output_tokens: 45 })
     assert.match(res.output, /^FINAL_OK/)
     assert.match(res.output, /--ignore-user-config/)
-    assert.match(res.output, /--ephemeral/)
-    assert.match(res.output, /--approve-for-me/)
+    assert.doesNotMatch(res.output, /--ephemeral/)
+    assert.match(res.output, /--dangerously-bypass-approvals-and-sandbox/)
     assert.doesNotMatch(res.output, /正在检查文件/)
+
+    const restricted = await executeSubcontract(
+      {
+        task: '检查受限沙箱与临时会话参数',
+        cwd: gitRepoDir,
+        sandbox: 'workspace-write',
+        persistSession: false,
+      },
+      cfg,
+    )
+    assert.equal(restricted.dryRun, undefined)
+    assert.equal(restricted.ok, true)
+    assert.match(restricted.output, /--approve-for-me/)
+    assert.match(restricted.output, /--ephemeral/)
   })
 
   it('validates structuredOutput against JSON Schema and rejects missing required fields', async () => {
-    const okCfg = resolvePluginConfig({
+    const okCfg = codexOnly({
       codexBin: mockBin,
       env: { MOCK_CODEX_MODE: 'structured-ok' },
     })
@@ -393,7 +410,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
     assert.equal(okRes.ok, true)
     assert.equal(okRes.structured?.status, 'completed')
 
-    const badCfg = resolvePluginConfig({
+    const badCfg = codexOnly({
       codexBin: mockBin,
       env: { MOCK_CODEX_MODE: 'structured-invalid' },
     })
@@ -409,9 +426,17 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
   })
 
   it('rejects incompatible worktree + isolation/ephemeral combinations consistently', async () => {
-    const cfg = resolvePluginConfig({ codexBin: mockBin })
+    const cfg = codexOnly({ codexBin: mockBin })
     await assert.rejects(
       () => executeSubcontract({ task: 'test', cwd: gitRepoDir, worktree: true, dryRun: true }, cfg),
+      /worktree=true 与当前隔离\/临时参数冲突/,
+    )
+    await assert.rejects(
+      () =>
+        executeSubcontract(
+          { task: 'test', cwd: gitRepoDir, worktree: true, useUserConfig: true, persistSession: false, dryRun: true },
+          cfg,
+        ),
       /worktree=true 与当前隔离\/临时参数冲突/,
     )
 
@@ -434,7 +459,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
 
   it('enforces mutually exclusive first-event, idle, and total timeouts and preserves timeout reason on concurrent cancel', async () => {
     // 1. 短 timeoutSec 小于 firstEventTimeoutSec 时，冷启动且只收到非事件 JSON 仍应判为 first_event 而非提前 idle
-    const firstCfg = resolvePluginConfig({
+    const firstCfg = codexOnly({
       codexBin: mockBin,
       env: { MOCK_CODEX_MODE: 'hang-first-event' },
       disposeGraceMs: 100,
@@ -454,7 +479,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
     assert.equal(firstRes.timeoutReason, 'first_event')
 
     // 2. 持续输出事件超过总时长上限时，触发 total 超时
-    const totalCfg = resolvePluginConfig({
+    const totalCfg = codexOnly({
       codexBin: mockBin,
       env: { MOCK_CODEX_MODE: 'continuous-events-forever' },
       disposeGraceMs: 100,
@@ -478,7 +503,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
     assert.equal(totalRes.timeoutReason, 'total')
 
     // 3. 收到首条有效事件后：持续进展自动续期成功，静默则触发 idle 超时
-    const okCfg = resolvePluginConfig({
+    const okCfg = codexOnly({
       codexBin: mockBin,
       env: { MOCK_CODEX_MODE: 'periodic-then-ok' },
     })
@@ -490,7 +515,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
     assert.equal(okRes.ok, true)
     assert.equal(okRes.output, 'periodic-done')
 
-    const idleCfg = resolvePluginConfig({
+    const idleCfg = codexOnly({
       codexBin: mockBin,
       env: { MOCK_CODEX_MODE: 'hang-after-event' },
       disposeGraceMs: 100,
@@ -508,7 +533,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
   it('reaps POSIX process group even when parent exits on SIGTERM while grandchild ignores SIGTERM and holds stdio', async () => {
     if (process.platform === 'win32') return
     const pidFile = path.join(tmpRoot, 'grandchild.pid')
-    const cfg = resolvePluginConfig({
+    const cfg = codexOnly({
       codexBin: mockBin,
       env: {
         MOCK_CODEX_MODE: 'parent-exit-grandchild-holds-pipe',
@@ -556,7 +581,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
     const secretVal = 'sk-mock-secret-"chunk"-999'
 
     // 1. 跨 chunk 与 JSON 转义的 stderr 脱敏
-    const stderrCfg = resolvePluginConfig({
+    const stderrCfg = codexOnly({
       codexBin: mockBin,
       isolatedEnvKeys: ['MOCK_SECRET_KEY'],
       env: {
@@ -573,7 +598,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
     assert.match(stderrRes.stderrTail, /\[REDACTED\]/)
 
     // 2. JSON 对象键命中凭据时拒绝发布 structured
-    const keyCfg = resolvePluginConfig({
+    const keyCfg = codexOnly({
       codexBin: mockBin,
       isolatedEnvKeys: ['MOCK_SECRET_KEY'],
       env: {
@@ -615,7 +640,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
   })
 
   it('bounds memory on heavy JSONL, large stderr, and huge unterminated stdout lines', async () => {
-    const cfg = resolvePluginConfig({
+    const cfg = codexOnly({
       codexBin: mockBin,
       env: { MOCK_CODEX_MODE: 'heavy-stream' },
     })
@@ -627,7 +652,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
   })
 
   it('validates resume UUID, passes explicit -C <cwd>, supports structured review via read-only exec, and isolates health probe env', async () => {
-    const cfg = resolvePluginConfig({ codexBin: mockBin })
+    const cfg = codexOnly({ codexBin: mockBin })
 
     // 1. 非 UUID sessionId 被拦截
     await assert.rejects(
@@ -647,7 +672,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
     assert.match(resumeRes.output, /"resume"/)
 
     // 3. 结构化审查走只读 exec + --output-schema 并通过 schema 校验
-    const structReviewCfg = resolvePluginConfig({
+    const structReviewCfg = codexOnly({
       codexBin: mockBin,
       env: { MOCK_CODEX_MODE: 'structured-review-ok' },
     })
@@ -670,7 +695,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
 
     // 4. health 探测隔离宿主凭据并对输出脱敏
     const probeSecret = 'sk-probe-secret-7777'
-    const healthCfg = resolvePluginConfig({
+    const healthCfg = codexOnly({
       codexBin: mockBin,
       isolatedEnvKeys: ['HEALTH_PROBE_SECRET'],
       env: {
@@ -689,7 +714,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
   })
 
   it('classifies quota and auth errors with fallbackRecommended=true', async () => {
-    const quotaCfg = resolvePluginConfig({
+    const quotaCfg = codexOnly({
       codexBin: mockBin,
       env: { MOCK_CODEX_MODE: 'quota-error' },
     })
@@ -699,7 +724,7 @@ describe('runner (real subprocess lifecycle & hardened edge cases)', () => {
     assert.equal(quotaRes.errorType, 'quota_exhausted')
     assert.equal(quotaRes.fallbackRecommended, true)
 
-    const authCfg = resolvePluginConfig({
+    const authCfg = codexOnly({
       codexBin: mockBin,
       env: { MOCK_CODEX_MODE: 'auth-error' },
     })

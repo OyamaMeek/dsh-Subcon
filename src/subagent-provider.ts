@@ -138,6 +138,7 @@ export class CodexSubconProvider implements SubagentProvider {
           ...(request.outputSchema ? { outputSchema: request.outputSchema, structuredOutput: true } : {}),
         },
         config,
+        this.runtimeState ? { balancer: this.runtimeState.getBalancer() } : undefined,
       )
 
       if (this.runtimeState) {

@@ -1,26 +1,44 @@
 {
   "name": "dsh-subcon",
   "version": "0.1.0",
-  "description": "DeepSeek Harness (dsh) plugin that wraps subtasks into clean normal Codex CLI requests and outsources execution to local Codex.",
+  "description": "DeepSeek Harness (dsh) plugin that outsources subtasks to local Codex CLI and Antigravity CLI with load balancing, failover, and live progress UI.",
+  "license": "MIT",
+  "author": {
+    "name": "OyamaMeek",
+    "url": "https://github.com/OyamaMeek"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OyamaMeek/dsh-Subcon.git"
+  },
+  "homepage": "https://github.com/OyamaMeek/dsh-Subcon#readme",
+  "bugs": {
+    "url": "https://github.com/OyamaMeek/dsh-Subcon/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "icon": "assets/icon.svg",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./src/index.ts",
-      "import": "./src/index.ts",
-      "default": "./src/index.ts"
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./client": "./src/client.js",
     "./package.json": "./package.json"
   },
   "files": [
+    "LICENSE",
+    "README.md",
     "assets",
-    "src",
-    "schemas",
     "cordis.patch.yml",
-    "README.md"
+    "dist",
+    "schemas",
+    "src/client.js"
   ],
   "dsh": {
     "type": "plugin",
@@ -44,6 +62,8 @@
     "dsh-plugin",
     "cordis",
     "codex",
+    "antigravity",
+    "agy",
     "subagent",
     "subcontractor"
   ],
@@ -53,7 +73,8 @@
   "scripts": {
     "test": "node --test test/*.test.ts",
     "health": "node src/cli.ts health",
-    "build": "tsc",
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

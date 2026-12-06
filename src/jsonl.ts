@@ -7,6 +7,7 @@ import type {
   RunProgressStep,
   RunProgressStepStatus,
   RunProgressUpdate,
+  StreamProtocol,
   TimeoutReason,
   UsageSummary,
 } from './types.ts'
@@ -36,15 +37,25 @@ const AUTH_PATTERNS: readonly RegExp[] = [
   /codex\s+login/i,
 ]
 
+const AGY_QUOTA_PATTERNS = [/resource_exhausted|overloaded|capacity|\b503\b/i]
+const AGY_AUTH_PATTERNS = [/unauthenticated|login\s+required|token\s+expired|agy\s+auth/i]
+const AGY_MODEL_PERMISSION_PATTERN = /permission_denied|model.*not.*found/i
+
 const INTERMEDIATE_PHASES = new Set(['commentary', 'progress', 'status', 'analysis'])
 const COMMAND_ITEMS = new Set(['command_execution', 'local_shell_call', 'shell_command'])
 const FILE_ITEMS = new Set(['file_change', 'patch_apply', 'apply_patch'])
 const TOOL_ITEMS = new Set(['mcp_tool_call', 'web_search', 'tool_call'])
 const PLAN_ITEMS = new Set(['todo_list', 'plan', 'update_plan'])
+const AGY_COMMAND_TOOLS = new Set(['run_command', 'shell', 'bash', 'send_command_input', 'command_status'])
+const AGY_FILE_TOOLS = new Set([
+  'write_to_file', 'write_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content', 'sed_file', 'notebook_edit',
+])
+const AGY_PLAN_TOOLS = new Set(['update_steps', 'update_plan', 'todo_list'])
+const MAX_AGY_RESPONSE_STEPS = 32
 const MAX_PROGRESS_STEPS = 20
 const PROGRESS_USAGE_KEYS = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens'] as const
 
-export function boundedProgressUsage(usage: UsageSummary | null): UsageSummary | null {
+export function boundedProgressUsage(usage: Readonly<Record<string, unknown>> | null): UsageSummary | null {
   if (!usage) return null
   const tokens: Partial<Record<typeof PROGRESS_USAGE_KEYS[number], number>> = {}
   for (const key of PROGRESS_USAGE_KEYS) {
@@ -183,6 +194,7 @@ export interface ParsedJsonlSummary {
   readonly lastAgentText: string | null
   readonly lastAgentStructured: Record<string, unknown> | null
   readonly secretKeyBlocked: boolean
+  readonly resultFailed?: boolean
 }
 
 export interface JsonlEventRecord {
@@ -202,6 +214,9 @@ export class JsonlStreamAggregator {
   private lastAgentText: string | null = null
   private lastAgentStructured: Record<string, unknown> | null = null
   private secretKeyBlocked = false
+  private resultFailed = false
+  private agyResultReceived = false
+  private readonly agyResponses = new Map<string, string>()
   private stage: RunProgressStage = 'thinking'
   private phaseText = '正在推理分析…'
   private activeCommand: string | null = null
@@ -209,9 +224,18 @@ export class JsonlStreamAggregator {
   private steps: readonly RunProgressStep[] | null = null
   private readonly progressSecrets: readonly string[]
 
-  constructor(progressSecrets: readonly string[] = []) {
+  constructor(
+    progressSecrets: readonly string[] = [],
+    protocol: StreamProtocol = 'codex',
+    includeCommandText = true,
+  ) {
     this.progressSecrets = progressSecrets
+    this.protocol = protocol
+    this.includeCommandText = includeCommandText
   }
+
+  private readonly protocol: StreamProtocol
+  private readonly includeCommandText: boolean
 
   private preview(text: string, limit = 160): string {
     const safe = redactRawText(text, this.progressSecrets).replace(/\s+/g, ' ').trim()
@@ -258,8 +282,14 @@ export class JsonlStreamAggregator {
     })
   }
 
-  ingest(event: Record<string, unknown>, decodedAgent?: DecodedAgentText): RunProgressUpdate {
+  ingest(
+    event: Record<string, unknown>,
+    decodedAgent?: DecodedAgentText,
+    secrets = this.progressSecrets,
+  ): RunProgressUpdate {
     this.eventCount += 1
+
+    if (this.protocol === 'agy') return this.progress(this.ingestAgy(event, secrets, decodedAgent))
 
     if (!this.sessionId) {
       for (const key of ['thread_id', 'session_id', 'conversation_id'] as const) {
@@ -330,7 +360,7 @@ export class JsonlStreamAggregator {
       if (text && this.errors.length < MAX_STORED_ERRORS) {
         this.errors.push(text.slice(0, MAX_ERROR_LEN))
       }
-      this.phaseText = this.preview(text) || 'Codex 执行遇到错误'
+      this.phaseText = (this.includeCommandText ? this.preview(text) : '') || 'Codex 执行遇到错误'
       setActivity('error', this.phaseText)
     }
 
@@ -356,7 +386,7 @@ export class JsonlStreamAggregator {
 
       if (evtType === 'item.started' || evtType === 'item.updated' || evtType === 'item.completed') {
         if (COMMAND_ITEMS.has(itemType)) {
-          const command = joinText(item.command) || joinText(item.cmd) || joinText(item.args)
+          const command = this.includeCommandText ? joinText(item.command) || joinText(item.cmd) || joinText(item.args) : ''
           const cmd = this.preview(command) || this.activeCommand || '命令'
           if (evtType === 'item.completed') {
             this.stage = 'thinking'
@@ -418,6 +448,137 @@ export class JsonlStreamAggregator {
       }
     }
 
+    return this.progress(activity)
+  }
+
+  private ingestAgy(
+    event: Record<string, unknown>,
+    secrets: readonly string[],
+    decodedAgent?: DecodedAgentText,
+  ): RunActivityEntry | undefined {
+    const name = String(event.event ?? '').trim().toLowerCase()
+    const nested = event[name]
+    const data = isPlainObject(nested) ? nested : event
+    if (!this.sessionId) {
+      const id = [event.conversation_id, data.conversation_id]
+        .find((candidate) => typeof candidate === 'string' && candidate.trim())
+      if (typeof id === 'string') this.sessionId = redactRawText(id.trim(), secrets)
+    }
+
+    const usage = data.usage ?? event.usage
+    if (isPlainObject(usage)) {
+      this.usage = boundedProgressUsage({
+        input_tokens: usage.input_tokens,
+        cached_input_tokens: usage.cache_read_tokens ?? usage.cached_input_tokens,
+        output_tokens: usage.output_tokens,
+        reasoning_output_tokens: usage.thinking_tokens ?? usage.reasoning_output_tokens,
+      })
+    }
+    const activity = (kind: RunActivityKind, summary = this.phaseText): RunActivityEntry => ({
+      at: new Date().toISOString(), stage: this.stage, kind, summary: this.preview(summary),
+    })
+
+    if (name === 'init') {
+      this.stage = 'thinking'
+      this.phaseText = 'AGY 会话已建立，开始分析任务…'
+      return activity('lifecycle')
+    }
+    if (name === 'result') {
+      this.agyResultReceived = true
+      this.agyResponses.clear()
+      this.stage = 'finishing'
+      this.activeCommand = null
+      if (decodedAgent) {
+        this.lastAgentText = decodedAgent.text.slice(-MAX_AGENT_TEXT_LEN)
+        this.lastAgentStructured = decodedAgent.structured
+        this.secretKeyBlocked ||= Boolean(decodedAgent.secretKeyBlocked)
+      }
+      const status = String(data.status ?? '').trim().toUpperCase()
+      if (status === 'ERROR' || status === 'FAILED') {
+        this.resultFailed = true
+        const error = data.error ?? data.message
+        const text = typeof error === 'string' ? error : error == null ? '' : JSON.stringify(error)
+        const safe = redactRawText(text, secrets)
+        if (safe && this.errors.length < MAX_STORED_ERRORS) this.errors.push(safe.slice(0, MAX_ERROR_LEN))
+        this.phaseText = (this.includeCommandText ? this.preview(safe) : '') || 'AGY 执行遇到错误'
+        return activity('error')
+      }
+      this.phaseText = '本轮执行完成，正在整理结果…'
+      return activity('lifecycle')
+    }
+    if (name !== 'step_update' || this.agyResultReceived) return
+
+    const stepType = String(data.step_type ?? '').toLowerCase()
+    const state = String(data.state ?? '').toUpperCase()
+    if (stepType === 'agent_response') {
+      const index = typeof data.step_index === 'number' || typeof data.step_index === 'string'
+        ? String(data.step_index) : ''
+      const previous = this.agyResponses.get(index) ?? ''
+      const text = redactRawText(previous + joinText(data.text_delta), secrets).slice(-MAX_AGENT_TEXT_LEN)
+      if (text) this.agyResponses.set(index, text)
+      if (this.agyResponses.size > MAX_AGY_RESPONSE_STEPS) {
+        const oldest = this.agyResponses.keys().next().value
+        if (oldest !== undefined) this.agyResponses.delete(oldest)
+      }
+      this.stage = 'responding'
+      const preview = this.preview(text, 300)
+      this.latestMessage = preview || this.latestMessage
+      this.phaseText = preview || '正在输出结果…'
+      if (text) this.lastAgentText = text
+      if (preview) return activity('message', preview)
+      return
+    }
+
+    const toolInfo = isPlainObject(data.tool_info) ? data.tool_info : undefined
+    const toolName = joinText(toolInfo?.name ?? data.tool_name).trim()
+    if (stepType === 'tool' || toolInfo || toolName) {
+      const params = isPlainObject(toolInfo?.parameters) ? toolInfo.parameters : {}
+      const tool = toolName.toLowerCase()
+      if (AGY_COMMAND_TOOLS.has(tool)) {
+        const command = (this.includeCommandText ? this.preview(joinText(params.CommandLine ?? params.command ?? params.cmd)) : '')
+          || this.activeCommand || '命令'
+        if (state === 'DONE') {
+          this.commandsTotal += 1
+          this.stage = 'thinking'
+          this.activeCommand = null
+          this.phaseText = `命令完成（累计 ${this.commandsTotal} 条）`
+        } else {
+          this.stage = 'running_command'
+          this.activeCommand = command
+          this.phaseText = `执行命令：${command}`
+        }
+        return activity('command', command)
+      }
+      if (AGY_FILE_TOOLS.has(tool)) {
+        const file = this.preview(joinText(params.TargetFile ?? params.Path ?? params.path ?? params.file_path)) || '文件变更'
+        this.stage = 'editing'
+        this.phaseText = `修改文件：${file}`
+        return activity('file', file)
+      }
+      if (AGY_PLAN_TOOLS.has(tool)) {
+        const steps = this.parseSteps(params.steps ?? params.plan ?? params.items)
+        if (steps) this.steps = steps
+        this.stage = 'thinking'
+        this.phaseText = steps?.find((step) => step.status === 'in_progress')?.text ?? '正在更新计划…'
+        return
+      }
+      this.stage = 'tool_call'
+      const label = toolName || '工具'
+      this.phaseText = `调用工具：${label}`
+      return activity('tool', label)
+    }
+
+    if (stepType === 'thinking' || stepType === 'thought' || stepType === 'reasoning') {
+      this.stage = 'thinking'
+      this.phaseText = this.preview(joinText(data.text_delta ?? data.text ?? data.summary)) || '正在推理分析…'
+    } else if (stepType === 'user_input' || stepType === 'system_message') {
+      this.stage = 'thinking'
+      this.phaseText = '正在规划与推理…'
+    }
+    return
+  }
+
+  private progress(activity?: RunActivityEntry): RunProgressUpdate {
     return {
       stage: this.stage,
       phaseText: this.preview(this.phaseText, 200),
@@ -442,12 +603,21 @@ export class JsonlStreamAggregator {
       lastAgentText: this.lastAgentText,
       lastAgentStructured: this.lastAgentStructured,
       secretKeyBlocked: this.secretKeyBlocked,
+      ...(this.protocol === 'agy' ? { resultFailed: this.resultFailed } : {}),
     }
   }
 }
 
 export function isValidCodexEvent(obj: Record<string, unknown>): boolean {
   return typeof obj.type === 'string' && obj.type.trim().length > 0
+}
+
+export function isValidAgyEvent(obj: Record<string, unknown>): boolean {
+  return typeof obj.event === 'string' && obj.event.trim().length > 0
+}
+
+export function isValidStreamEvent(obj: Record<string, unknown>, protocol: StreamProtocol = 'codex'): boolean {
+  return protocol === 'agy' ? isValidAgyEvent(obj) : isValidCodexEvent(obj)
 }
 
 export function parseJsonlEvents(
@@ -477,12 +647,14 @@ export function classifyCodexError(params: {
   readonly idleTimeoutSec?: number
   readonly elapsedSec: number
   readonly firstEventTimeoutSec?: number
+  readonly providerLabel?: string
 }): ClassifiedError {
+  const providerLabel = params.providerLabel ?? 'Codex'
   if (params.cancelled) {
     return {
       errorType: 'cancelled',
       fallbackRecommended: false,
-      hint: 'Codex 外包任务已被取消或由宿主释放。',
+      hint: `${providerLabel} 外包任务已被取消或由宿主释放。`,
     }
   }
 
@@ -492,59 +664,59 @@ export function classifyCodexError(params: {
       return {
         errorType: 'timeout',
         fallbackRecommended: true,
-        hint: `Codex 启动后连续 ${waited}s 未收到首条有效结构化事件（首事件阈值 ${params.firstEventTimeoutSec ?? 0}s），已判定冷启动卡死并终止进程。可重试或由主代理直接接管。`,
+        hint: `${providerLabel} 启动后连续 ${waited}s 未收到首条有效结构化事件（首事件阈值 ${params.firstEventTimeoutSec ?? 0}s），已判定冷启动卡死并终止进程。可重试或由主代理直接接管。`,
       }
     }
     if (params.timeoutReason === 'total') {
       return {
         errorType: 'timeout',
         fallbackRecommended: true,
-        hint: `Codex 总耗时达到上限（${Math.round(params.elapsedSec)}s）并已终止进程，建议拆分任务或调高 maxTotalTimeoutSec。`,
+        hint: `${providerLabel} 总耗时达到上限（${Math.round(params.elapsedSec)}s）并已终止进程，建议拆分任务或调高 maxTotalTimeoutSec。`,
       }
     }
     return {
       errorType: 'timeout',
       fallbackRecommended: true,
-      hint: `Codex 连续 ${(params.idleSec ?? 0).toFixed(1)}s 无新进展（空闲阈值 ${params.idleTimeoutSec ?? 0}s），已终止进程。可重试或由主代理直接接管。`,
+      hint: `${providerLabel} 连续 ${(params.idleSec ?? 0).toFixed(1)}s 无新进展（空闲阈值 ${params.idleTimeoutSec ?? 0}s），已终止进程。可重试或由主代理直接接管。`,
     }
   }
 
   const combined = [params.stderrText, ...params.eventErrors].join('\n')
-  if (/\b403\b/.test(combined) && /无权访问|forbidden|model.*not.*allowed/i.test(combined)) {
-    return {
-      errorType: 'model_permission_error',
-      fallbackRecommended: true,
-      hint: '当前账号或提供商无权访问所选模型，请调整配置中的模型名称或切换槽位。',
-    }
-  }
-
-  if (QUOTA_PATTERNS.some((pat) => pat.test(combined))) {
-    return {
-      errorType: 'quota_exhausted',
-      fallbackRecommended: true,
-      hint: '检测到 Codex 额度或速率限制（429 / usage limit），建议主代理立即直接接管，不要循环重试。',
-    }
-  }
-
-  if (AUTH_PATTERNS.some((pat) => pat.test(combined))) {
-    return {
-      errorType: 'auth_error',
-      fallbackRecommended: true,
-      hint: 'Codex 登录态无效或未登录，请先在终端运行 `codex login` 检查认证，当前任务可由主代理接管。',
-    }
-  }
-
   if (/not\s+inside\s+a\s+trusted\s+directory|not\s+a\s+git\s+repository/i.test(combined)) {
     return {
       errorType: 'repo_or_trust_error',
       fallbackRecommended: false,
-      hint: '目标目录不是 Git 仓库或未被信任，请检查 cwd 配置。',
+      hint: `${providerLabel} 无法使用目标目录，请检查 cwd 的 Git 仓库和信任配置。`,
+    }
+  }
+  if (AGY_MODEL_PERMISSION_PATTERN.test(combined)
+    || (/\b403\b/.test(combined) && /无权访问|forbidden|model.*not.*allowed/i.test(combined))) {
+    return {
+      errorType: 'model_permission_error',
+      fallbackRecommended: true,
+      hint: `${providerLabel} 当前账号或提供商无权访问所选模型，请调整配置中的模型名称或切换槽位。`,
+    }
+  }
+
+  if ([...QUOTA_PATTERNS, ...AGY_QUOTA_PATTERNS].some((pat) => pat.test(combined))) {
+    return {
+      errorType: 'quota_exhausted',
+      fallbackRecommended: true,
+      hint: `检测到 ${providerLabel} 额度、速率限制或服务过载，建议切换可用后端或由主代理直接接管。`,
+    }
+  }
+
+  if ([...AUTH_PATTERNS, ...AGY_AUTH_PATTERNS].some((pat) => pat.test(combined))) {
+    return {
+      errorType: 'auth_error',
+      fallbackRecommended: true,
+      hint: `${providerLabel} 登录态无效或未登录，请检查本地 CLI 或提供商的认证配置。`,
     }
   }
 
   return {
     errorType: 'execution_error',
     fallbackRecommended: true,
-    hint: `Codex 非正常退出（exitCode=${params.exitCode}），请查看 stderrTail 诊断或由主代理接管。`,
+    hint: `${providerLabel} 执行失败（exitCode=${params.exitCode}），请查看诊断信息或由主代理接管。`,
   }
 }

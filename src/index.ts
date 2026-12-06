@@ -193,12 +193,25 @@ export function apply(
 }
 
 export {
+  DEFAULT_AGY_PROVIDER,
   DEFAULT_OPENAI_PROVIDER,
+  findProviderByModel,
+  getProviderDisplayName,
   mapEffortForProvider,
   resolveDispatchRoute,
   resolvePluginConfig,
   resolveTier,
+  VALID_LOAD_BALANCE_STRATEGIES,
 } from './config.ts'
+export {
+  buildAgyExecArgv,
+  buildAgyResumeArgv,
+  buildAgyReviewArgv,
+  encodeAgyStreamInput,
+  resolveAgyCommand,
+  type ResolvedAgyBinary,
+} from './agy-cli.ts'
+export { defaultLoadBalancer, SubconLoadBalancer } from './balancer.ts'
 export {
   buildCommonConfigArgs,
   buildExecArgv,
@@ -214,10 +227,21 @@ export {
 export {
   classifyCodexError,
   decodeAgentText,
+  isValidAgyEvent,
   isValidCodexEvent,
+  isValidStreamEvent,
   JsonlStreamAggregator,
   parseJsonlEvents,
 } from './jsonl.ts'
+export {
+  discoverModels,
+  discoverProviderModels,
+  extractConfiguredModels,
+  ModelCatalogCache,
+  parseAgyModelsOutput,
+  parseCodexModelsOutput,
+  parseCustomModelsPayload,
+} from './models.ts'
 export {
   packageResumePrompt,
   packageReviewInstructions,
@@ -249,6 +273,7 @@ export {
   startResumeExecution,
   startReviewExecution,
   startSubcontractExecution,
+  type ExecutionOptions,
   type RunningExecutionHandle,
 } from './runner.ts'
 export { validateAgainstJsonSchema } from './schema-validator.ts'
@@ -270,6 +295,7 @@ export {
   registerSubconTools,
   renderCodexRunResponse,
   renderHealthResponse,
+  renderModelsResponse,
 } from './tools.ts'
 export { defaultSettingsFilePath, SubconRuntimeState, type TrackedRunRecord } from './runtime-state.ts'
 export { guardLocalRequest, registerSubconWebApi, WEB_ROUTE_PREFIX } from './web-api.ts'

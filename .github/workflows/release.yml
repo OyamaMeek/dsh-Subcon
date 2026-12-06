@@ -1,0 +1,202 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag matching package.json version (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-pack:
+    name: Verify & Pack Tarball
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      tarball: ${{ steps.pack.outputs.tarball }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.x"
+          cache: "npm"
+
+      - name: Validate release tag and package version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          VERSION=$(node -p "require('./package.json').version")
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::Tag ($TAG) does not match package.json version (v$VERSION)."
+            exit 1
+          fi
+          if echo "$VERSION" | grep -q "-"; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build distribution
+        run: npm run build
+
+      - name: Check client script syntax
+        run: node --check src/client.js
+
+      - name: Run tests
+        run: npm test
+
+      - name: Pack prebuilt tarball
+        id: pack
+        run: |
+          mkdir -p release-artifacts
+          TARBALL=$(npm pack --pack-destination release-artifacts --json --ignore-scripts | node -e 'const fs = require("node:fs"); console.log(JSON.parse(fs.readFileSync(0, "utf8"))[0].filename);')
+          cp "release-artifacts/$TARBALL" "release-artifacts/dsh-subcon.tgz"
+          (
+            cd release-artifacts
+            sha256sum "$TARBALL" "dsh-subcon.tgz" > SHA256SUMS.txt
+          )
+          tar -tzf "release-artifacts/$TARBALL" | grep -Fx "package/dist/index.js" >/dev/null
+          tar -tzf "release-artifacts/$TARBALL" | grep -Fx "package/src/client.js" >/dev/null
+          tar -tzf "release-artifacts/$TARBALL" | grep -Fx "package/cordis.patch.yml" >/dev/null
+          tar -tzf "release-artifacts/$TARBALL" | grep -Fx "package/assets/icon.svg" >/dev/null
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: release-artifacts/
+          retention-days: 7
+
+  github-release:
+    name: Publish GitHub Release
+    needs: verify-and-pack
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: release-artifacts
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-and-pack.outputs.tag }}
+          VERSION: ${{ needs.verify-and-pack.outputs.version }}
+          TARBALL: ${{ needs.verify-and-pack.outputs.tarball }}
+          IS_PRERELEASE: ${{ needs.verify-and-pack.outputs.is_prerelease }}
+        run: |
+          NOTES=$(cat <<EOF
+          ### 快速安装（DeepSeek Harness）
+
+          **方式 1：从 npm 安装（推荐）**
+          \`\`\`bash
+          dsh plugin --profile desktop add dsh-subcon@${VERSION}
+          # Web 端将 desktop 改为 web
+          \`\`\`
+
+          **方式 2：从本 Release 预编译包安装（无需 npm）**
+          \`\`\`bash
+          dsh plugin --profile desktop add https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${TARBALL}
+          # 或始终安装最新版：
+          dsh plugin --profile desktop add https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/dsh-subcon.tgz
+          \`\`\`
+
+          安装完成后请**完全重启 DeepSeek Harness** 生效。
+          EOF
+          )
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              "release-artifacts/$TARBALL" \
+              "release-artifacts/dsh-subcon.tgz" \
+              "release-artifacts/SHA256SUMS.txt" \
+              --clobber
+          else
+            EXTRA_ARGS=()
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              EXTRA_ARGS+=(--target "$GITHUB_SHA")
+            fi
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              "release-artifacts/$TARBALL" \
+              "release-artifacts/dsh-subcon.tgz" \
+              "release-artifacts/SHA256SUMS.txt" \
+              --title "$TAG" \
+              --notes "$NOTES" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
+
+  npm-publish:
+    name: Publish to npm
+    needs: verify-and-pack
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.x"
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: release-artifacts
+
+      - name: Publish tarball to npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TARBALL: ${{ needs.verify-and-pack.outputs.tarball }}
+          IS_PRERELEASE: ${{ needs.verify-and-pack.outputs.is_prerelease }}
+        run: |
+          PUBLISH_ARGS=(--access public --provenance)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PUBLISH_ARGS+=(--tag next)
+          fi
+
+          if [ -n "$NPM_TOKEN" ]; then
+            NPMRC=$(mktemp)
+            trap 'rm -f "$NPMRC"' EXIT
+            printf '%s\n' "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > "$NPMRC"
+            chmod 600 "$NPMRC"
+            npm publish "release-artifacts/$TARBALL" --userconfig "$NPMRC" "${PUBLISH_ARGS[@]}"
+          else
+            echo "NPM_TOKEN not set; attempting npm Trusted Publishing (OIDC)..."
+            # 无 NPM_TOKEN 时尝试 npm Trusted Publishing (OIDC)，要求 npm >= 11.5.1
+            npm install -g npm@latest
+            npm publish "release-artifacts/$TARBALL" "${PUBLISH_ARGS[@]}"
+          fi

@@ -31,7 +31,7 @@ export function tomlString(value: string): string {
   return JSON.stringify(value)
 }
 
-function isExecutableFile(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
+export function isExecutableFile(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
   try {
     const st = statSync(filePath)
     if (!st.isFile()) return false
@@ -99,7 +99,7 @@ export function getPosixExtraBinDirs(platform: NodeJS.Platform = process.platfor
   })
 }
 
-function getEnvPathValue(
+export function getEnvPathValue(
   env: Readonly<Record<string, string | undefined>>,
   platform: NodeJS.Platform,
 ): string {
@@ -110,7 +110,7 @@ function getEnvPathValue(
   return ''
 }
 
-function findInDirs(
+export function findInDirs(
   binaryName: string,
   dirs: readonly string[],
   platform: NodeJS.Platform = process.platform,
@@ -146,6 +146,7 @@ export function resolveWindowsCmdShim(
   shimPath: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
   platform: NodeJS.Platform = process.platform,
+  binaryName: 'codex' | 'agy' = 'codex',
 ): readonly [string, string] | null {
   let content: string
   try {
@@ -171,7 +172,7 @@ export function resolveWindowsCmdShim(
   // 2) 匹配标准 npm shim：`"%_prog%" ... "%dp0%\node_modules\...\codex.js"` 或 `node "%~dp0\...\codex.js"`
   const scriptMatches = [
     ...content.matchAll(/"([^"]*(?:%dp0%|%~dp0)[^"]*\.(?:c?m?js))"/gi),
-    ...content.matchAll(/"([^"]*codex\.(?:c?m?js))"/gi),
+    ...content.matchAll(new RegExp(`"([^"]*${binaryName}\\.(?:c?m?js))"`, 'gi')),
   ]
 
   let scriptPath: string | null = null
@@ -183,7 +184,7 @@ export function resolveWindowsCmdShim(
       break
     }
   }
-  if (!scriptPath) {
+  if (!scriptPath && binaryName === 'codex') {
     // 兜底检查标准 npm 全局安装布局
     const standardCandidate = path.join(shimDir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')
     if (existsSync(standardCandidate)) {
@@ -427,7 +428,7 @@ export function buildSubprocessEnv(
   const childEnv = buildIsolatedProbeEnv(config, baseEnv, platform)
 
   // 仅当当前路由的 Provider 需要自定义 API Key 时，定向注入该 Provider 自身的 Key
-  const activeKey = route.provider.envKey?.trim()
+  const activeKey = route.provider.kind === 'builtin_agy' ? undefined : route.provider.envKey?.trim()
   if (activeKey) {
     const val =
       readEnvKeyNormalized(config.env, activeKey, caseInsensitive)

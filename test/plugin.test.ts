@@ -186,7 +186,11 @@ describe('dsh-subcon Cordis plugin integration', () => {
   it('installs via Cordis Standard Schema + Fiber lifecycle, handles ContentBlock[] and run.id, and disposes cleanly', async () => {
     assert.equal(name, 'dsh-subcon')
     const host = createCordisLikeHost({ workspaceDir: tmpDir })
-    const dispose = host.installPlugin({ Config, apply }, { codexBin: mockBin })
+    const dispose = host.installPlugin({ Config, apply }, {
+      codexBin: mockBin,
+      workMode: 'primary_only',
+      failoverEnabled: false,
+    })
 
     assert.equal(host.providers.has('codex-subcon'), true)
     assert.deepEqual(
@@ -194,6 +198,7 @@ describe('dsh-subcon Cordis plugin integration', () => {
       [
         'codex_subcontract',
         'codex_subcontract_health',
+        'codex_subcontract_models',
         'codex_subcontract_resume',
         'codex_subcontract_review',
       ],
@@ -284,9 +289,26 @@ describe('dsh-subcon Cordis plugin integration', () => {
     const dispose2 = apply(toolsOnlyHost.ctx, { codexBin: mockBin })
     const sectionText = toolsOnlyHost.sections.get('plugin:dsh-subcon')?.text ?? ''
     assert.match(sectionText, /codex_subcontract/)
+    assert.match(sectionText, /默认主动派单规则/)
+    assert.match(sectionText, /不要等用户点名/)
     assert.doesNotMatch(sectionText, /原生子代理 Provider/)
+    assert.match(toolsOnlyHost.tools.get('codex_subcontract')?.description ?? '', /默认优先外包入口/)
     await dispose2()
     assert.equal(toolsOnlyHost.sections.size, 0)
+
+    const subagentOnlyHost = createCordisLikeHost({
+      workspaceDir: tmpDir,
+      enableSubagents: true,
+      enableTools: false,
+      enableSystemPrompt: true,
+    })
+    const dispose3 = apply(subagentOnlyHost.ctx, { codexBin: mockBin })
+    const subagentPrompt = subagentOnlyHost.sections.get('plugin:dsh-subcon')?.text ?? ''
+    assert.match(subagentPrompt, /默认主动派单规则/)
+    assert.match(subagentPrompt, /原生子代理 Provider `codex-subcon`/)
+    assert.doesNotMatch(subagentPrompt, /codex_subcontract_resume/)
+    await dispose3()
+    assert.equal(subagentOnlyHost.sections.size, 0)
   })
 
   it('supports legacy ctx.subagents.provider API and run.dispose() cancellation', async () => {
@@ -296,6 +318,8 @@ describe('dsh-subcon Cordis plugin integration', () => {
     })
     const dispose = apply(host.ctx, {
       codexBin: mockBin,
+      workMode: 'primary_only',
+      failoverEnabled: false,
       providerName: 'codex',
       enableTools: false,
       injectSystemPrompt: false,
