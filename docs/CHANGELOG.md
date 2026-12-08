@@ -200,3 +200,17 @@
   - Ruby YAML 解析器验证 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 语法通过；`git diff --check` 无空白错误。
 - **涉及文件**：`LICENSE`、`package.json`、`.github/workflows/ci.yml`、`.github/workflows/release.yml`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
 - **提交信息**：`3466d60` feat(subcon): add AGY failover, model discovery, and npm/release publishing
+
+## 2026-12-08 20:59 (+08:00)
+
+- **用户需求**：将 DeepSeek Harness 左侧导航栏入口名称由「Codex 外包」改为「Subcon」。
+- **实际改动**：
+  - `src/client.js`：将 `sidebar.panellist` 与 `plugins.item` 两个插槽注册的 `label` 由 `'Codex 外包'` 修改为 `'Subcon'`。
+  - `test/web-ui.test.ts`：补充断言验证 `sidebar.panellist:dsh-subcon` 与 `plugins.item:dsh-subcon` 的 `label()` 返回 `'Subcon'`。
+  - `README.md`：同步更新左侧导航栏入口名称与侧边栏运行角标说明中的「Codex 外包」为「Subcon」。
+- **验证**：
+  - `node --check src/client.js && npm run typecheck && npm run build && npm test`：全部通过（83/83 单测通过）。
+  - `git diff --check`：通过。
+  - 重新打包 `dsh-subcon-0.1.0.tgz` 至 `~/.dsh/local-plugins/dsh-subcon/`，通过 `dsh plugin --profile desktop remove dsh-subcon` + `add file:...` 重装到本机桌面端，并核验 `~/.dsh/profiles/desktop/node_modules/dsh-subcon/src/client.js` 中 `sidebar.panellist` 与 `plugins.item` 的 `label` 均为 `'Subcon'`。
+- **涉及文件**：`src/client.js`、`test/web-ui.test.ts`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
+- **提交信息**：待提交

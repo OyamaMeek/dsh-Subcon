@@ -38,7 +38,7 @@ dsh plugin --profile desktop add https://github.com/OyamaMeek/dsh-Subcon/release
 
 > **安装后生效步骤**：
 > 1. 命令行安装完成后，请**完全重启 DeepSeek Harness**。
-> 2. 重启后打开左侧导航栏 **「Codex 外包」**，可一键查看 `codex` / `agy` 双端健康体检、拉取可用模型列表并热修改外包配置（自动持久化，无需手改 YAML）。
+> 2. 重启后打开左侧导航栏 **「Subcon」**，可一键查看 `codex` / `agy` 双端健康体检、拉取可用模型列表并热修改外包配置（自动持久化，无需手改 YAML）。
 > 3. 本包已在 `package.json` 声明 `dsh.bundle.patch: "./cordis.patch.yml"`，安装后会自动挂载 `dsh-subcon` 插件本体及 `@deepseek-ai/dsh-tool-subagent`（`subagent_codex_subcon`）。
 
 ### 更新与卸载
@@ -62,7 +62,7 @@ dsh plugin --profile desktop remove dsh-subcon
    - **通道 1 — 原生 `SubagentProvider`（`ctx.subagents`）**：默认注册名为 `codex-subcon` 的一次性外部子代理 Provider（支持原生 `ContentBlock[]`、返回唯一 `run.id`、支持 `outputSchema` 校验、`AbortSignal` 与 `run.dispose()`），配套 `cordis.patch.yml` 自动挂载 `@deepseek-ai/dsh-tool-subagent`（`maxDepth: provider-managed`、`backgroundMode: one-shot`、`toolName: subagent_codex_subcon`）。
    - **通道 2 — 增强外包工具集（`ctx.tools`）**：注册 `codex_subcontract`、`codex_subcontract_resume`（校验 UUID 并显式 `-C <cwd>` 续跑）、`codex_subcontract_review`（普通审查走 `codex exec review`，结构化审查走只读 `codex exec --output-schema` 并校验结果）、`codex_subcontract_health`、`codex_subcontract_models`（自动拉取各后端可用模型目录）五个工具，遵循 DSH 0.2.x `defineTool` 契约并支持零配额 `dryRun`。
    - **通道 3 — 动态系统提示词指引（`ctx.systemPrompt`）**：按当前作用域实际已挂载的入口动态生成默认主动派单协作 SOP（明确主代理统筹验收、执行活默认拆包交给 Codex 与豁免边界），并在插件卸载时通过 Cordis Fiber `.dispose()` 与 `retirement` 优雅退场。
-   - **通道 4 — 原生插件管理界面与实时进度监控（`dsh.client` + `ctx.webServer`）**：在 DeepSeek Harness 左侧导航栏「Codex 外包」与「插件管理」中提供可视化控制台，支持零配额健康体检、外包参数热配置持久化（`$DSH_HOME/dsh-subcon-settings.json`，保存即生效无需重启）、常规请求包装 Dry-Run 预览，以及[实时进度追踪与任务中止](#实时进度与界面)。
+   - **通道 4 — 原生插件管理界面与实时进度监控（`dsh.client` + `ctx.webServer`）**：在 DeepSeek Harness 左侧导航栏「Subcon」与「插件管理」中提供可视化控制台，支持零配额健康体检、外包参数热配置持久化（`$DSH_HOME/dsh-subcon-settings.json`，保存即生效无需重启）、常规请求包装 Dry-Run 预览，以及[实时进度追踪与任务中止](#实时进度与界面)。
    - **Cordis 4.x 兼容**：`Config` 导出满足 Standard Schema v1（`Config['~standard'].validate()`），可直接由 `ctx.plugin()` 加载校验。
 3. **零侵入与工程级健壮性（借鉴 `codex-orchestrator`）**
    - 默认启用 `--ignore-user-config`（`defaultSandbox: danger-full-access`、`defaultEphemeral: false`），复用本机 `~/.codex/auth.json` 登录态，**绝不修改 `~/.codex/config.toml` 或 `~/.codex/AGENTS.md`**；按需开启 `defaultEphemeral: true`（或单次传 `persistSession: false`）即可避免写入日常 Codex 历史（若需使用 Codex 原生 `--worktree`，需显式开启 `useUserConfig: true` 与 `persistSession: true`，插件会提前拦截冲突组合）。
@@ -107,7 +107,7 @@ dsh plugin --profile <desktop|web|cli> add link:/绝对路径/dsh-Subcon
 ## 实时进度与界面
 
 - **本地 SSE 与断线轮询**：侧边栏和监控面板通过同一个前端状态存储共享 `GET /dsh-subcon/events` 连接。接口只接受本地回环请求，并在请求带有 `Origin` 时校验同源。连接建立时和运行记录更新时，服务端通过 `runs` 事件发送任务列表快照。连接失败或断开时，前端每 3 秒轮询 `GET /dsh-subcon/status` 的 `runs` 字段，并尝试重连。恢复推送后停止轮询。浏览器缺少 `EventSource` 时直接轮询。
-- **侧边栏运行角标**：「Codex 外包」图标显示运行中的任务数，超过 9 个时显示 `9+`。悬停可查看任务总数和列表中首个运行任务的当前阶段摘要（`phaseText`）。
+- **侧边栏运行角标**：「Subcon」图标显示运行中的任务数，超过 9 个时显示 `9+`。悬停可查看任务总数和列表中首个运行任务的当前阶段摘要（`phaseText`）。
 - **监控面板**：后端将 Codex 的 `todo_list`、`plan`、`update_plan` 项和 `plan.updated` 事件解析为 `RunProgressStep`，通过运行记录的 `steps` 字段提供给前端。缺少计划步骤时，前端从近期活动（`recentActivities`）中合并连续重复项，并结合当前阶段生成清单。圆角清单卡片用镂空勾选表示已完成、旋转圆环表示进行中、空心圆表示未开始。任务运行时，卡片底部显示珊瑚橙 4 点动画和每秒更新的中文耗时，例如「正在运行 命令 3分钟 29秒」。启用 `prefers-reduced-motion` 时，步骤圆环、4 点指示器和侧边栏角标停用动画。展开详情可查看当前命令（`activeCommand`）、活动时间线，以及收到的 Token 用量（`usage`）。
 - **全通道中止**：原生子代理任务，以及通过增强工具发起的外包、续跑和审查任务，运行时均可在各自卡片点击「中止任务」。前端通过 `POST /dsh-subcon/cancel` 提交对应的 `runId`，后端调用该任务的中止回调。
 - **自动拉取模型列表**：设置面板打开后按渠道并行调用 `GET /dsh-subcon/models?provider=...`（带 5 分钟 TTL 缓存、并发去重与客户端断连取消），为 Codex（`codex debug models`，失败自动降级 `--bundled`）、AGY（`agy models`）及自定义 Responses 端点（`modelCatalogFile` 或 `GET <baseUrl>/models`）渲染下拉模型选择器，同时保留「留空沿用默认」、按需刷新与自定义模型 ID 输入；保存或重置配置后自动淘汰旧请求并重新拉取。
