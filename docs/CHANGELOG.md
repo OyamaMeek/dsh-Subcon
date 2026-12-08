@@ -213,4 +213,4 @@
   - `git diff --check`：通过。
   - 重新打包 `dsh-subcon-0.1.0.tgz` 至 `~/.dsh/local-plugins/dsh-subcon/`，通过 `dsh plugin --profile desktop remove dsh-subcon` + `add file:...` 重装到本机桌面端，并核验 `~/.dsh/profiles/desktop/node_modules/dsh-subcon/src/client.js` 中 `sidebar.panellist` 与 `plugins.item` 的 `label` 均为 `'Subcon'`。
 - **涉及文件**：`src/client.js`、`test/web-ui.test.ts`、`README.md`、`memory/progress.md`、`docs/CHANGELOG.md`
-- **提交信息**：待提交
+- **提交信息**：`aabbae8` feat(ui): rename sidebar entry label to Subcon
